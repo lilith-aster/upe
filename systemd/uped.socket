@@ -1,0 +1,12 @@
+[Unit]
+Description=Unified Pin Entry sockets
+
+[Socket]
+ListenStream=%t/upe/request.sock
+ListenStream=%t/upe/frontend.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

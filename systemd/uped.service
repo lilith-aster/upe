@@ -1,0 +1,8 @@
+[Unit]
+Description=Unified Pin Entry daemon
+Requires=uped.socket
+After=uped.socket
+
+[Service]
+ExecStart=%h/.local/bin/uped
+Restart=on-failure

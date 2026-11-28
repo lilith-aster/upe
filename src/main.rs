@@ -1,0 +1,75 @@
+mod askpass;
+mod cli;
+mod client;
+mod daemon;
+mod origin;
+mod pinentry;
+mod protocol;
+mod runtime;
+mod tui;
+
+use anyhow::Result;
+use clap::Parser;
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::ExitCode;
+
+enum Applet {
+    Daemon,
+    Tui,
+    Pinentry,
+    Askpass,
+}
+
+impl Applet {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "uped" | "daemon" => Some(Self::Daemon),
+            "upe-tui" | "tui" => Some(Self::Tui),
+            "upe-pinentry" | "pinentry" => Some(Self::Pinentry),
+            "upe-askpass" | "askpass" => Some(Self::Askpass),
+            _ => None,
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("upe: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    let mut args = std::env::args_os();
+    let program = args.next().unwrap_or_else(|| OsString::from("upe"));
+    let name = Path::new(&program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("upe");
+    let mut args = args.peekable();
+    let applet = Applet::from_name(name).or_else(|| {
+        let applet = Applet::from_name(args.peek()?.to_str()?)?;
+        args.next();
+        Some(applet)
+    });
+
+    match applet {
+        Some(Applet::Daemon) => {
+            let args =
+                cli::DaemonArgs::parse_from(std::iter::once(OsString::from("uped")).chain(args));
+            daemon::run(args.max_pending_secs).await
+        }
+        Some(Applet::Askpass) => askpass::run(args).await,
+        Some(Applet::Pinentry) => pinentry::run(args).await,
+        Some(Applet::Tui) => {
+            tui::Args::parse_from(std::iter::once(OsString::from("upe-tui")).chain(args));
+            tui::run().await
+        }
+        None => cli::run(cli::Cli::parse_from(std::iter::once(program).chain(args))).await,
+    }
+}
