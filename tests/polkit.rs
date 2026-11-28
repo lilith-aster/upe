@@ -378,14 +378,30 @@ async fn polkit_agent_registers_verifies_caller_reregisters_and_unregisters_on_s
         Some("org.freedesktop.PolicyKit1.Error.Failed")
     );
 
-    // Authority restart via NameOwnerChanged causes the agent to reconnect and re-register.
-    let owner_changed = Message::signal(BUS_PATH, BUS, "NameOwnerChanged")
+    // Stopping polkitd (empty new owner) must wait passively without reconnecting or calling
+    // StartServiceByName until a new owner appears on NameOwnerChanged.
+    let authority_stopped = Message::signal(BUS_PATH, BUS, "NameOwnerChanged")
         .unwrap()
         .sender(BUS)
         .unwrap()
-        .build(&(AUTHORITY, ":1.10", ":1.11"))
+        .build(&(AUTHORITY, ":1.10", ""))
         .unwrap();
-    write_dbus_message(&mut bus, &owner_changed).await;
+    write_dbus_message(&mut bus, &authority_stopped).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err(),
+        "agent should not immediately reconnect/reactivate stopped polkitd"
+    );
+
+    // Once polkitd returns with a new owner, the agent reconnects and re-registers.
+    let authority_returned = Message::signal(BUS_PATH, BUS, "NameOwnerChanged")
+        .unwrap()
+        .sender(BUS)
+        .unwrap()
+        .build(&(AUTHORITY, "", ":1.11"))
+        .unwrap();
+    write_dbus_message(&mut bus, &authority_returned).await;
     drop(bus);
 
     let mut bus2 = tokio::time::timeout(Duration::from_secs(5), accept_dbus_client(&listener))
@@ -431,14 +447,17 @@ async fn polkit_agent_registers_verifies_caller_reregisters_and_unregisters_on_s
     );
 }
 
-#[tokio::test]
-async fn polkit_agent_rejects_remote_sessions() {
+async fn assert_session_rejected(
+    session_uid: u32,
+    session_type: &'static str,
+    remote: bool,
+    expected_error: &str,
+) {
     let binary = env!("CARGO_BIN_EXE_upe");
     let dir = tempfile::tempdir().unwrap();
     let bus_path = dir.path().join("bus");
     let listener = UnixListener::bind(&bus_path).unwrap();
     let address = format!("unix:path={}", bus_path.display());
-    let uid = getuid().as_raw();
 
     let child = Command::new(binary)
         .arg("upe-polkit-agent")
@@ -515,10 +534,11 @@ async fn polkit_agent_rejects_remote_sessions() {
                     let (_, prop): (String, String) = msg.body().deserialize().unwrap();
                     let value: OwnedValue = match prop.as_str() {
                         "User" => {
-                            OwnedValue::try_from(Value::from((uid, user_path.clone()))).unwrap()
+                            OwnedValue::try_from(Value::from((session_uid, user_path.clone())))
+                                .unwrap()
                         }
-                        "Remote" => OwnedValue::from(true),
-                        "Type" => OwnedValue::from(Str::from("wayland")),
+                        "Remote" => OwnedValue::from(remote),
+                        "Type" => OwnedValue::from(Str::from(session_type)),
                         _ => OwnedValue::from(Str::from("3")),
                     };
                     Message::method_return(&header)
@@ -533,10 +553,11 @@ async fn polkit_agent_rejects_remote_sessions() {
                         ("Id", OwnedValue::from(Str::from("3"))),
                         (
                             "User",
-                            OwnedValue::try_from(Value::from((uid, user_path.clone()))).unwrap(),
+                            OwnedValue::try_from(Value::from((session_uid, user_path.clone())))
+                                .unwrap(),
                         ),
-                        ("Type", OwnedValue::from(Str::from("wayland"))),
-                        ("Remote", OwnedValue::from(true)),
+                        ("Type", OwnedValue::from(Str::from(session_type))),
+                        ("Remote", OwnedValue::from(remote)),
                     ]);
                     Message::method_return(&header)
                         .unwrap()
@@ -558,7 +579,21 @@ async fn polkit_agent_rejects_remote_sessions() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("local Wayland or X11 session"),
+        stderr.contains(expected_error),
         "unexpected stderr: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn polkit_agent_rejects_remote_tty_and_other_user_sessions() {
+    let uid = getuid().as_raw();
+    assert_session_rejected(uid, "wayland", true, "local Wayland or X11 session").await;
+    assert_session_rejected(uid, "tty", false, "local Wayland or X11 session").await;
+    assert_session_rejected(
+        uid.wrapping_add(1),
+        "wayland",
+        false,
+        "belongs to another user",
+    )
+    .await;
 }

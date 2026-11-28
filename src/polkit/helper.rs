@@ -106,10 +106,10 @@ where
     write_line(&mut output, cookie.as_bytes()).await?;
     let result = converse(input, output, prompt).await?;
     if result == Conversation::Success {
-        ensure!(
-            child.wait().await?.success(),
-            "polkit helper exited unsuccessfully"
-        );
+        let status = tokio::time::timeout(IO_TIMEOUT, child.wait())
+            .await
+            .context("polkit helper exit timed out")??;
+        ensure!(status.success(), "polkit helper exited unsuccessfully");
     }
     Ok(result)
 }
@@ -171,6 +171,9 @@ where
 }
 
 fn append_notice(out: &mut String, message: &str) {
+    if message.is_empty() {
+        return;
+    }
     if !out.is_empty() && out.len() < MAX_NOTICE {
         out.push('\n');
     }
@@ -243,7 +246,9 @@ pub(super) fn username(uid: u32) -> Result<Option<OsString>> {
             0 if entry.is_null() => return Ok(None),
             0 => {
                 // A successful lookup with a non-null result initialized the record and its name.
-                let name = unsafe { CStr::from_ptr((*entry).pw_name) }.to_bytes();
+                let name_ptr = unsafe { (*entry).pw_name };
+                ensure!(!name_ptr.is_null(), "missing PAM username");
+                let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
                 ensure!(
                     !name.is_empty()
                         && !name.starts_with(b"-")
@@ -422,6 +427,11 @@ mod tests {
     async fn executable_transport_clears_env_checks_exit_status_and_handles_cancel() {
         use std::os::unix::fs::PermissionsExt;
 
+        // Verify the parent test runner actually has these environment variables set so the
+        // helper script's emptiness assertions genuinely validate `env_clear()`.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("mock-helper.sh");
         std::fs::write(
@@ -429,7 +439,8 @@ mod tests {
             r#"#!/bin/sh
 set -eu
 [ "$1" = "alice" ] || exit 11
-[ -z "${UPE_UNRELATED_SECRET:-}" ] || exit 12
+[ -z "${CARGO_MANIFEST_DIR:-}" ] || exit 12
+[ -z "${CARGO_PKG_NAME:-}" ] || exit 14
 IFS= read -r cookie
 [ "$cookie" = "cookie-ok" ] || [ "$cookie" = "cookie-bad-exit" ] || exit 13
 printf 'PAM_PROMPT_ECHO_OFF Helper password:\n'

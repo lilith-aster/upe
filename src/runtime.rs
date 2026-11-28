@@ -58,7 +58,11 @@ pub fn peer_pid(stream: &UnixStream) -> Result<Option<i32>> {
 
 pub async fn connect(name: &str) -> Result<UnixStream> {
     let dir = directory()?;
-    check_directory(&dir)?;
+    connect_in(&dir, name).await
+}
+
+pub(crate) async fn connect_in(dir: &Path, name: &str) -> Result<UnixStream> {
+    check_directory(dir)?;
     let path = dir.join(name);
     socket_metadata(&path)?;
     let stream = tokio::time::timeout(crate::protocol::IO_TIMEOUT, UnixStream::connect(&path))
@@ -94,45 +98,54 @@ impl Drop for DirectSockets {
 
 impl Listeners {
     pub fn open() -> Result<Self> {
-        let dir = directory()?;
+        Self::open_in(directory()?, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_dir(dir: PathBuf) -> Result<Self> {
+        Self::open_in(dir, false)
+    }
+
+    fn open_in(dir: PathBuf, allow_inherited: bool) -> Result<Self> {
         let request_path = dir.join(REQUEST);
         let frontend_path = dir.join(FRONTEND);
-        let mut inherited = listenfd::ListenFd::from_env();
-
-        if inherited.len() != 0 {
-            check_directory(&dir)?;
-            ensure!(inherited.len() == 2, "uped expects two activated sockets");
-            let mut request = None;
-            let mut frontend = None;
-            for index in 0..2 {
-                let listener = inherited
-                    .take_unix_listener(index)?
-                    .context("missing activated socket")?;
-                ensure!(
-                    rustix::net::sockopt::socket_acceptconn(&listener)?,
-                    "inherited socket is not listening"
-                );
-                let address = listener.local_addr()?;
-                let path = address
-                    .as_pathname()
-                    .context("activated socket has no pathname")?;
-                socket_metadata(path)?;
-                listener.set_nonblocking(true)?;
-                let slot = if path == request_path {
-                    &mut request
-                } else if path == frontend_path {
-                    &mut frontend
-                } else {
-                    bail!("unexpected activated socket pathname");
-                };
-                ensure!(slot.is_none(), "duplicate activated socket");
-                *slot = Some(UnixListener::from_std(listener)?);
+        if allow_inherited {
+            let mut inherited = listenfd::ListenFd::from_env();
+            if inherited.len() != 0 {
+                check_directory(&dir)?;
+                ensure!(inherited.len() == 2, "uped expects two activated sockets");
+                let mut request = None;
+                let mut frontend = None;
+                for index in 0..2 {
+                    let listener = inherited
+                        .take_unix_listener(index)?
+                        .context("missing activated socket")?;
+                    ensure!(
+                        rustix::net::sockopt::socket_acceptconn(&listener)?,
+                        "inherited socket is not listening"
+                    );
+                    let address = listener.local_addr()?;
+                    let path = address
+                        .as_pathname()
+                        .context("activated socket has no pathname")?;
+                    socket_metadata(path)?;
+                    listener.set_nonblocking(true)?;
+                    let slot = if path == request_path {
+                        &mut request
+                    } else if path == frontend_path {
+                        &mut frontend
+                    } else {
+                        bail!("unexpected activated socket pathname");
+                    };
+                    ensure!(slot.is_none(), "duplicate activated socket");
+                    *slot = Some(UnixListener::from_std(listener)?);
+                }
+                return Ok(Self {
+                    request: request.context("missing request socket")?,
+                    frontend: frontend.context("missing frontend socket")?,
+                    _direct: None,
+                });
             }
-            return Ok(Self {
-                request: request.context("missing request socket")?,
-                frontend: frontend.context("missing frontend socket")?,
-                _direct: None,
-            });
         }
 
         match DirBuilder::new().mode(0o700).create(&dir) {

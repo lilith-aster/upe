@@ -408,7 +408,19 @@ pub async fn run(max_pending_secs: u64) -> Result<()> {
         (1..=MAX_TIMEOUT_SECS).contains(&max_pending_secs),
         "maximum pending time must be between 1 and {MAX_TIMEOUT_SECS} seconds"
     );
-    let sockets = Listeners::open()?;
+    run_with_listeners(Listeners::open()?, max_pending_secs).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_in(dir: std::path::PathBuf, max_pending_secs: u64) -> Result<()> {
+    ensure!(
+        (1..=MAX_TIMEOUT_SECS).contains(&max_pending_secs),
+        "maximum pending time must be between 1 and {MAX_TIMEOUT_SECS} seconds"
+    );
+    run_with_listeners(Listeners::open_dir(dir)?, max_pending_secs).await
+}
+
+async fn run_with_listeners(sockets: Listeners, max_pending_secs: u64) -> Result<()> {
     let daemon = Arc::new(Daemon::new(max_pending_secs));
     let requests = Arc::new(Semaphore::new(64));
     let frontends = Arc::new(Semaphore::new(64));

@@ -121,6 +121,7 @@ async fn session_subject(connection: &Connection) -> Result<Identity> {
     };
     let session = LoginSessionProxy::builder(connection)
         .path(path)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;
     ensure!(
@@ -160,25 +161,69 @@ pub async fn run() -> Result<()> {
             registration = register(&locale) => registration?,
         };
         let mut agent = Agent::new(owner);
-        let stopped = tokio::select! {
+        let new_owner = tokio::select! {
             biased;
-            _ = &mut stop => true,
-            result = agent.serve(&connection, &mut messages) => { result?; false }
+            _ = &mut stop => None,
+            result = agent.serve(&connection, &mut messages) => Some(result?),
         };
         drop(agent);
-        drop(messages);
-        if stopped {
+        let Some(new_owner) = new_owner else {
+            drop(messages);
             let _ = tokio::time::timeout(
                 IO_TIMEOUT,
                 authority.unregister_authentication_agent(&subject, AGENT_PATH),
             )
             .await;
             return Ok(());
+        };
+        if new_owner.is_empty() {
+            // polkitd stopped; wait passively for it to return rather than reactivating it.
+            let returned = tokio::select! {
+                biased;
+                _ = &mut stop => false,
+                result = wait_for_authority(&mut messages) => { result?; true }
+            };
+            if !returned {
+                drop(messages);
+                drop(authority);
+                let _ = connection.close().await;
+                return Ok(());
+            }
         }
         // The registration is bound to the old authority connection. Drop it before re-registering.
+        drop(messages);
         drop(authority);
         connection.close().await?;
     }
+}
+
+async fn wait_for_authority(messages: &mut MessageStream) -> Result<()> {
+    loop {
+        let message = messages
+            .try_next()
+            .await?
+            .context("polkit system bus disconnected")?;
+        if let Some((_, new)) = authority_owner_change(&message)
+            && !new.is_empty()
+        {
+            return Ok(());
+        }
+    }
+}
+
+fn authority_owner_change(message: &Message) -> Option<(String, String)> {
+    let header = message.header();
+    if header.message_type() != Type::Signal
+        || header.sender().map(|sender| sender.as_str()) != Some(BUS)
+        || header.path().map(|path| path.as_str()) != Some(BUS_PATH)
+        || header.interface().map(|name| name.as_str()) != Some(BUS)
+        || header.member().map(|member| member.as_str()) != Some("NameOwnerChanged")
+    {
+        return None;
+    }
+    let body = message.body();
+    let (name, old, new) = body.deserialize::<(&str, &str, &str)>().ok()?;
+    (name == AUTHORITY && new != old).then(|| (old.to_owned(), new.to_owned()))
 }
 
 async fn register(
@@ -251,6 +296,7 @@ async fn register_on(
 struct HelperOverride {
     socket: std::path::PathBuf,
     expected_uid: u32,
+    runtime_dir: std::path::PathBuf,
 }
 
 struct Pending {
@@ -283,6 +329,7 @@ impl Agent {
         owner: OwnedUniqueName,
         socket: std::path::PathBuf,
         expected_uid: u32,
+        runtime_dir: std::path::PathBuf,
     ) -> Self {
         Self {
             owner,
@@ -291,18 +338,23 @@ impl Agent {
             helper: Some(HelperOverride {
                 socket,
                 expected_uid,
+                runtime_dir,
             }),
         }
     }
 
-    async fn serve(&mut self, connection: &Connection, messages: &mut MessageStream) -> Result<()> {
+    async fn serve(
+        &mut self,
+        connection: &Connection,
+        messages: &mut MessageStream,
+    ) -> Result<String> {
         loop {
             tokio::select! {
                 biased;
                 message = messages.try_next() => {
                     let message = message?.context("polkit system bus disconnected")?;
-                    if self.authority_left(&message) {
-                        return Ok(());
+                    if let Some(new_owner) = self.authority_left(&message) {
+                        return Ok(new_owner);
                     }
                     if let Some(reply) = self.handle(&message)? {
                         connection.send(&reply).await?;
@@ -316,22 +368,9 @@ impl Agent {
         }
     }
 
-    fn authority_left(&self, message: &Message) -> bool {
-        let header = message.header();
-        if header.message_type() != Type::Signal
-            || header.sender().map(|sender| sender.as_str()) != Some(BUS)
-            || header.path().map(|path| path.as_str()) != Some(BUS_PATH)
-            || header.interface().map(|name| name.as_str()) != Some(BUS)
-            || header.member().map(|member| member.as_str()) != Some("NameOwnerChanged")
-        {
-            return false;
-        }
-        message
-            .body()
-            .deserialize::<(&str, &str, &str)>()
-            .is_ok_and(|(name, old, new)| {
-                name == AUTHORITY && old == self.owner.as_str() && new != old
-            })
+    fn authority_left(&self, message: &Message) -> Option<String> {
+        let (old, new) = authority_owner_change(message)?;
+        (old == self.owner.as_str()).then_some(new)
     }
 
     fn handle(&mut self, message: &Message) -> zbus::Result<Option<Message>> {
@@ -392,7 +431,7 @@ impl Agent {
         else {
             return error(header, INVALID_ARGS, "invalid authentication request");
         };
-        if !valid_cookie(cookie) || action.is_empty() {
+        if !valid_cookie(cookie) || action.is_empty() || action.len() > 4096 {
             return error(header, INVALID_ARGS, "invalid authentication request");
         }
         if self
@@ -406,9 +445,11 @@ impl Agent {
             return error(header, FAILED, "too many pending polkit authentications");
         }
         let mut request = Submission::new(Kind::Secret, Source::Polkit, String::new());
-        request.description = message;
+        let mut description = message;
+        description.truncate(helper::char_boundary(&description, 4096));
+        request.description = description;
         request.context.polkit_action = Some(action);
-        request.context.polkit_details = details;
+        request.context.polkit_details = truncate_details(details);
         if request.validate().is_err() {
             return error(header, INVALID_ARGS, "invalid authentication metadata");
         }
@@ -478,6 +519,27 @@ fn valid_cookie(cookie: &str) -> bool {
         && !cookie.bytes().any(|byte| matches!(byte, b'\n' | b'\r' | 0))
 }
 
+fn truncate_details(details: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut total = 0usize;
+    for (key, value) in details {
+        if out.len() == 64 || total >= 8192 {
+            break;
+        }
+        let max_key = 4096.min(8192 - total);
+        let key_end = helper::char_boundary(&key, max_key);
+        let key_slice = &key[..key_end];
+        if out.contains_key(key_slice) {
+            continue;
+        }
+        let max_val = 4096.min(8192 - total - key_slice.len());
+        let val_end = helper::char_boundary(&value, max_val);
+        total += key_slice.len() + val_end;
+        out.insert(key_slice.to_owned(), value[..val_end].to_owned());
+    }
+    out
+}
+
 fn select_user(identities: Vec<Identity>) -> Result<OsString> {
     let own_uid = getuid().as_raw();
     let mut candidates: Vec<u32> = identities
@@ -507,6 +569,10 @@ async fn authenticate(
 ) -> Result<helper::Conversation> {
     let username = tokio::task::spawn_blocking(move || select_user(identities)).await??;
     request.title = format!("Authentication as {}", username.to_string_lossy());
+    #[cfg(test)]
+    let runtime_dir = helper_override
+        .as_ref()
+        .map(|override_cfg| override_cfg.runtime_dir.clone());
     let prompt_fn = |prompt: String, notice: String, error: String| {
         let mut request = request.clone();
         request.prompt = prompt;
@@ -518,7 +584,16 @@ async fn authenticate(
             request.description.push_str(&notice[..end]);
         }
         request.error = error;
+        #[cfg(test)]
+        let runtime_dir = runtime_dir.clone();
         async move {
+            #[cfg(test)]
+            let (status, secret) = if let Some(dir) = runtime_dir {
+                client::submit_in(&dir, request).await?
+            } else {
+                client::submit(request).await?
+            };
+            #[cfg(not(test))]
             let (status, secret) = client::submit(request).await?;
             match status {
                 Status::Answered => Ok(Some(secret.context("uped returned no PAM response")?)),
@@ -698,9 +773,9 @@ mod tests {
             .unwrap()
     }
 
-    async fn wait_for_pending(prompt: &str) -> crate::protocol::Request {
+    async fn wait_for_pending(dir: &std::path::Path, prompt: &str) -> crate::protocol::Request {
         for _ in 0..100 {
-            if let Ok(snapshot) = client::snapshot().await
+            if let Ok(snapshot) = client::snapshot_in(dir).await
                 && let Some(req) = snapshot
                     .pending
                     .iter()
@@ -713,9 +788,9 @@ mod tests {
         panic!("timed out waiting for pending request {prompt:?}");
     }
 
-    async fn wait_for_no_pending() {
+    async fn wait_for_no_pending(dir: &std::path::Path) {
         for _ in 0..100 {
-            if let Ok(snapshot) = client::snapshot().await
+            if let Ok(snapshot) = client::snapshot_in(dir).await
                 && snapshot.pending.is_empty()
             {
                 return;
@@ -725,24 +800,71 @@ mod tests {
         panic!("timed out waiting for pending requests to clear");
     }
 
+    #[test]
+    fn select_user_prefers_own_uid_and_skips_non_unix_user() {
+        let own_uid = getuid().as_raw();
+        let expected = helper::username(own_uid).unwrap().unwrap();
+        let other_uid = if own_uid == 0 { 65534 } else { 0 };
+        let identities = vec![
+            (
+                "unix-group".to_owned(),
+                HashMap::from([("gid".to_owned(), OwnedValue::from(0u32))]),
+            ),
+            (
+                "unix-user".to_owned(),
+                HashMap::from([("uid".to_owned(), OwnedValue::from(other_uid))]),
+            ),
+            (
+                "unix-user".to_owned(),
+                HashMap::from([("uid".to_owned(), OwnedValue::from(own_uid))]),
+            ),
+        ];
+        assert_eq!(select_user(identities).unwrap(), expected);
+
+        let only_group = vec![(
+            "unix-group".to_owned(),
+            HashMap::from([("gid".to_owned(), OwnedValue::from(0u32))]),
+        )];
+        assert!(select_user(only_group).is_err());
+    }
+
+    #[test]
+    fn truncate_details_enforces_protocol_limits_at_utf8_boundaries() {
+        let mut details = BTreeMap::new();
+        details.insert("command_line".to_owned(), "é".repeat(3000));
+        for idx in 0..80 {
+            details.insert(format!("k{idx:02}"), "v".repeat(200));
+        }
+        let truncated = truncate_details(details);
+        assert!(truncated.len() <= 64);
+        assert!(
+            truncated
+                .iter()
+                .all(|(k, v)| k.len() <= 4096 && v.len() <= 4096)
+        );
+        let total: usize = truncated.iter().map(|(k, v)| k.len() + v.len()).sum();
+        assert!(total <= 8192);
+        let mut submission = Submission::new(Kind::Secret, Source::Polkit, String::new());
+        submission.context.polkit_details = truncated;
+        assert!(submission.validate().is_ok());
+    }
+
     #[tokio::test]
     async fn agent_enforces_sender_exchanges_pam_with_uped_and_cancels_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = dir.path().join("runtime");
-        std::fs::create_dir(&runtime).unwrap();
-        // SAFETY: Only this unit test in the binary mutates XDG_RUNTIME_DIR.
-        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime) };
+        let upe_dir = dir.path().join("upe");
 
-        let daemon_task = tokio::spawn(async {
-            let _ = daemon::run(60).await;
+        let daemon_dir = upe_dir.clone();
+        let daemon_task = tokio::spawn(async move {
+            let _ = daemon::run_in(daemon_dir, 60).await;
         });
         for _ in 0..100 {
-            if runtime.join("upe/frontend.sock").exists() {
+            if upe_dir.join("frontend.sock").exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(runtime.join("upe/frontend.sock").exists());
+        assert!(upe_dir.join("frontend.sock").exists());
 
         let uid = getuid().as_raw();
         let expected_user = helper::username(uid)
@@ -751,18 +873,20 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        // Start a mock socket helper that serves 4 sequential sessions:
+        // Start a mock socket helper that serves 6 sequential sessions:
         // 1) multi-turn SUCCESS
         // 2) user-denied (EOF after prompt)
         // 3) helper FAILURE
         // 4) cancelled mid-prompt via CancelAuthentication (must observe EOF)
+        // 5) cancelled via CancelAuthentication with NO_REPLY_EXPECTED
+        // 6) oversized message + polkit_details truncated cleanly -> SUCCESS
         let helper_path = dir.path().join("helper.socket");
         let helper_listener = UnixListener::bind(&helper_path).unwrap();
         let helper_user = expected_user.clone();
         let (cancel_eof_tx, cancel_eof_rx) = tokio::sync::oneshot::channel::<()>();
         let helper_task = tokio::spawn(async move {
             let mut cancel_eof_tx = Some(cancel_eof_tx);
-            for round in 0..4 {
+            for round in 0..6 {
                 let (stream, _) = helper_listener.accept().await.unwrap();
                 let (r, mut w) = stream.into_split();
                 let mut reader = BufReader::new(r);
@@ -821,6 +945,25 @@ mod tests {
                             let _ = tx.send(());
                         }
                     }
+                    4 => {
+                        assert_eq!(cookie, "cookie-noreply-cancel\n");
+                        w.write_all(b"PAM_PROMPT_ECHO_OFF NoReply prompt:\n")
+                            .await
+                            .unwrap();
+                        let mut buf = String::new();
+                        let n = reader.read_line(&mut buf).await.unwrap();
+                        assert_eq!(n, 0, "NO_REPLY_EXPECTED cancel must close helper stream");
+                    }
+                    5 => {
+                        assert_eq!(cookie, "cookie-long-meta\n");
+                        w.write_all(b"PAM_PROMPT_ECHO_OFF Long meta prompt:\n")
+                            .await
+                            .unwrap();
+                        let mut p = String::new();
+                        reader.read_line(&mut p).await.unwrap();
+                        assert_eq!(p, "long-ok\n");
+                        w.write_all(b"SUCCESS\n").await.unwrap();
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -850,7 +993,7 @@ mod tests {
             register_on(conn, subject, "C.UTF-8").await.unwrap();
         let mut bus = server_accept.await.unwrap();
 
-        let mut agent = Agent::with_socket_helper(owner, helper_path, uid);
+        let mut agent = Agent::with_socket_helper(owner, helper_path, uid, upe_dir.clone());
         let serve_task = tokio::spawn(async move { agent.serve(&conn, &mut messages).await });
 
         // 1. Forged sender must be rejected with AccessDenied.
@@ -875,7 +1018,7 @@ mod tests {
         let ok_serial = ok_call.primary_header().serial_num();
         write_dbus_message(&mut bus, &ok_call).await.unwrap();
 
-        let req1 = wait_for_pending("Password 1:").await;
+        let req1 = wait_for_pending(&upe_dir, "Password 1:").await;
         assert_eq!(req1.submission.source, Source::Polkit);
         assert_eq!(
             req1.submission.context.polkit_action.as_deref(),
@@ -891,19 +1034,25 @@ mod tests {
         );
         assert!(req1.submission.description.contains("Notice text"));
         assert!(req1.submission.title.contains(&expected_user));
-        client::change(Frontend::Answer {
-            id: req1.id.to_string(),
-            secret: Some(Secret::new(Zeroizing::new(b"first-secret".to_vec())).unwrap()),
-        })
+        client::change_in(
+            &upe_dir,
+            Frontend::Answer {
+                id: req1.id.to_string(),
+                secret: Some(Secret::new(Zeroizing::new(b"first-secret".to_vec())).unwrap()),
+            },
+        )
         .await
         .unwrap();
 
-        let req2 = wait_for_pending("Code 2:").await;
+        let req2 = wait_for_pending(&upe_dir, "Code 2:").await;
         assert_eq!(req2.submission.error, "Try code");
-        client::change(Frontend::Answer {
-            id: req2.id.to_string(),
-            secret: Some(Secret::new(Zeroizing::new(b"second-code".to_vec())).unwrap()),
-        })
+        client::change_in(
+            &upe_dir,
+            Frontend::Answer {
+                id: req2.id.to_string(),
+                secret: Some(Secret::new(Zeroizing::new(b"second-code".to_vec())).unwrap()),
+            },
+        )
         .await
         .unwrap();
 
@@ -915,10 +1064,13 @@ mod tests {
         let deny_call = begin_call(":1.10", "org.example.deny", "cookie-deny", uid);
         let deny_serial = deny_call.primary_header().serial_num();
         write_dbus_message(&mut bus, &deny_call).await.unwrap();
-        let req = wait_for_pending("Deny prompt:").await;
-        client::change(Frontend::Deny {
-            id: req.id.to_string(),
-        })
+        let req = wait_for_pending(&upe_dir, "Deny prompt:").await;
+        client::change_in(
+            &upe_dir,
+            Frontend::Deny {
+                id: req.id.to_string(),
+            },
+        )
         .await
         .unwrap();
         let reply = read_dbus_message(&mut bus).await.unwrap();
@@ -933,11 +1085,14 @@ mod tests {
         let fail_call = begin_call(":1.10", "org.example.fail", "cookie-fail", uid);
         let fail_serial = fail_call.primary_header().serial_num();
         write_dbus_message(&mut bus, &fail_call).await.unwrap();
-        let req = wait_for_pending("Fail prompt:").await;
-        client::change(Frontend::Answer {
-            id: req.id.to_string(),
-            secret: Some(Secret::new(Zeroizing::new(b"wrong-pass".to_vec())).unwrap()),
-        })
+        let req = wait_for_pending(&upe_dir, "Fail prompt:").await;
+        client::change_in(
+            &upe_dir,
+            Frontend::Answer {
+                id: req.id.to_string(),
+                secret: Some(Secret::new(Zeroizing::new(b"wrong-pass".to_vec())).unwrap()),
+            },
+        )
         .await
         .unwrap();
         let reply = read_dbus_message(&mut bus).await.unwrap();
@@ -948,12 +1103,25 @@ mod tests {
             Some(FAILED)
         );
 
-        // 5. Forged CancelAuthentication is rejected while legitimate CancelAuthentication
-        //    removes the pending uped request and closes the helper socket.
+        // 5. Duplicate cookie rejected, forged CancelAuthentication rejected, and legitimate
+        //    CancelAuthentication removes the pending uped request and closes the helper socket.
         let cancel_begin = begin_call(":1.10", "org.example.cancel", "cookie-cancel", uid);
         let cancel_begin_serial = cancel_begin.primary_header().serial_num();
         write_dbus_message(&mut bus, &cancel_begin).await.unwrap();
-        let _req = wait_for_pending("Cancel prompt:").await;
+        let _req = wait_for_pending(&upe_dir, "Cancel prompt:").await;
+
+        let duplicate_begin = begin_call(":1.10", "org.example.cancel", "cookie-cancel", uid);
+        let duplicate_serial = duplicate_begin.primary_header().serial_num();
+        write_dbus_message(&mut bus, &duplicate_begin)
+            .await
+            .unwrap();
+        let reply = read_dbus_message(&mut bus).await.unwrap();
+        assert_eq!(reply.message_type(), Type::Error);
+        assert_eq!(reply.header().reply_serial(), Some(duplicate_serial));
+        assert_eq!(
+            reply.header().error_name().map(|n| n.as_str()),
+            Some(FAILED)
+        );
 
         let forged_cancel = cancel_call(":1.99", "cookie-cancel");
         let forged_cancel_serial = forged_cancel.primary_header().serial_num();
@@ -965,7 +1133,10 @@ mod tests {
             reply.header().error_name().map(|n| n.as_str()),
             Some("org.freedesktop.DBus.Error.AccessDenied")
         );
-        assert_eq!(client::snapshot().await.unwrap().pending.len(), 1);
+        assert_eq!(
+            client::snapshot_in(&upe_dir).await.unwrap().pending.len(),
+            1
+        );
 
         let legit_cancel = cancel_call(":1.10", "cookie-cancel");
         let legit_cancel_serial = legit_cancel.primary_header().serial_num();
@@ -987,13 +1158,101 @@ mod tests {
             begin_reply.header().error_name().map(|n| n.as_str()),
             Some(CANCELLED)
         );
-        wait_for_no_pending().await;
+        wait_for_no_pending(&upe_dir).await;
         tokio::time::timeout(Duration::from_secs(2), cancel_eof_rx)
             .await
             .unwrap()
             .unwrap();
 
-        // 6. Race-safe back-to-back BeginAuthentication + CancelAuthentication queued together.
+        // 6. CancelAuthentication with NO_REPLY_EXPECTED cancels without emitting a cancel reply.
+        let noreply_begin =
+            begin_call(":1.10", "org.example.noreply", "cookie-noreply-cancel", uid);
+        let noreply_begin_serial = noreply_begin.primary_header().serial_num();
+        write_dbus_message(&mut bus, &noreply_begin).await.unwrap();
+        let _req = wait_for_pending(&upe_dir, "NoReply prompt:").await;
+
+        let noreply_cancel = Message::method_call(AGENT_PATH, "CancelAuthentication")
+            .unwrap()
+            .interface(AGENT)
+            .unwrap()
+            .sender(":1.10")
+            .unwrap()
+            .destination(":1.1")
+            .unwrap()
+            .with_flags(Flags::NoReplyExpected)
+            .unwrap()
+            .build(&"cookie-noreply-cancel")
+            .unwrap();
+        write_dbus_message(&mut bus, &noreply_cancel).await.unwrap();
+        let reply = read_dbus_message(&mut bus).await.unwrap();
+        assert_eq!(reply.message_type(), Type::Error);
+        assert_eq!(reply.header().reply_serial(), Some(noreply_begin_serial));
+        assert_eq!(
+            reply.header().error_name().map(|n| n.as_str()),
+            Some(CANCELLED)
+        );
+        wait_for_no_pending(&upe_dir).await;
+
+        // 7. Oversized display-only message and polkit_details are truncated cleanly, while
+        //    oversized action ID is still rejected with InvalidArgs.
+        let long_action = begin_call(":1.10", &"a".repeat(4097), "cookie-long-action", uid);
+        let long_action_serial = long_action.primary_header().serial_num();
+        write_dbus_message(&mut bus, &long_action).await.unwrap();
+        let reply = read_dbus_message(&mut bus).await.unwrap();
+        assert_eq!(reply.message_type(), Type::Error);
+        assert_eq!(reply.header().reply_serial(), Some(long_action_serial));
+        assert_eq!(
+            reply.header().error_name().map(|n| n.as_str()),
+            Some(INVALID_ARGS)
+        );
+
+        let long_details = BTreeMap::from([("command_line".to_owned(), "é".repeat(3000))]);
+        let identities = vec![(
+            "unix-user".to_owned(),
+            HashMap::from([("uid".to_owned(), OwnedValue::from(uid))]),
+        )];
+        let long_meta = Message::method_call(AGENT_PATH, "BeginAuthentication")
+            .unwrap()
+            .interface(AGENT)
+            .unwrap()
+            .sender(":1.10")
+            .unwrap()
+            .destination(":1.1")
+            .unwrap()
+            .build(&(
+                "org.freedesktop.policykit.exec",
+                "é".repeat(3000),
+                "",
+                long_details,
+                "cookie-long-meta",
+                identities,
+            ))
+            .unwrap();
+        let long_meta_serial = long_meta.primary_header().serial_num();
+        write_dbus_message(&mut bus, &long_meta).await.unwrap();
+        let req = wait_for_pending(&upe_dir, "Long meta prompt:").await;
+        assert!(req.submission.description.len() <= 4096);
+        assert!(
+            req.submission
+                .context
+                .polkit_details
+                .get("command_line")
+                .is_some_and(|v| v.len() <= 4096 && !v.is_empty())
+        );
+        client::change_in(
+            &upe_dir,
+            Frontend::Answer {
+                id: req.id.to_string(),
+                secret: Some(Secret::new(Zeroizing::new(b"long-ok".to_vec())).unwrap()),
+            },
+        )
+        .await
+        .unwrap();
+        let reply = read_dbus_message(&mut bus).await.unwrap();
+        assert_eq!(reply.message_type(), Type::MethodReturn);
+        assert_eq!(reply.header().reply_serial(), Some(long_meta_serial));
+
+        // 8. Race-safe back-to-back BeginAuthentication + CancelAuthentication queued together.
         let race_begin = begin_call(":1.10", "org.example.race", "cookie-race", uid);
         let race_begin_serial = race_begin.primary_header().serial_num();
         let race_cancel = cancel_call(":1.10", "cookie-race");
@@ -1017,9 +1276,9 @@ mod tests {
             begin_reply.header().error_name().map(|n| n.as_str()),
             Some(CANCELLED)
         );
-        wait_for_no_pending().await;
+        wait_for_no_pending(&upe_dir).await;
 
-        // 7. Authority leaving triggers clean exit from Agent::serve.
+        // 9. Authority leaving returns the new owner cleanly from Agent::serve.
         let owner_changed = Message::signal(BUS_PATH, BUS, "NameOwnerChanged")
             .unwrap()
             .sender(BUS)
@@ -1027,11 +1286,12 @@ mod tests {
             .build(&(AUTHORITY, ":1.10", ""))
             .unwrap();
         write_dbus_message(&mut bus, &owner_changed).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), serve_task)
+        let new_owner = tokio::time::timeout(Duration::from_secs(2), serve_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(new_owner.is_empty());
 
         helper_task.await.unwrap();
         daemon_task.abort();
