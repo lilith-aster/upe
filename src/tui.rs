@@ -542,7 +542,91 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Origin, Source, Status, Submission};
+    use crate::protocol::{AskPasswordHint, ContextHint, Origin, Source, Status, Submission};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn sample_request(source: Source, silent: bool) -> Request {
+        let mut submission = Submission::new(Kind::Secret, source, "Unlock disk".to_owned());
+        submission.context = ContextHint {
+            ask_password: Some(AskPasswordHint {
+                pid: 4242,
+                exe: Some("/usr/bin/systemd-cryptsetup\x1b[31m".to_owned()),
+                unit: Some("systemd-cryptsetup@root.service\u{202e}".to_owned()),
+                id: Some("cryptsetup:/dev/vda2\nnext".to_owned()),
+                silent,
+            }),
+            ..ContextHint::default()
+        };
+        Request {
+            id: Uuid::new_v4(),
+            submission,
+            origin: Origin {
+                pid: None,
+                exe: None,
+                cgroup: None,
+                unit: None,
+                parent_exe: None,
+            },
+            created_ms: 0,
+            deadline_ms: 0,
+            state: Status::Pending,
+        }
+    }
+
+    fn render_text(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn silent_ask_password_prompt_hides_input_length_dots() {
+        for silent in [false, true] {
+            let request = sample_request(Source::AskPassword, silent);
+            let mut app = App::new(Arc::new(Snapshot {
+                pending: vec![request],
+                ..Snapshot::default()
+            }));
+            app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .await
+                .unwrap();
+            for ch in ['a', 'b', 'c'] {
+                app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                    .await
+                    .unwrap();
+            }
+            let rendered = render_text(&mut app);
+            if silent {
+                assert!(!rendered.contains('•'), "silent prompt leaked length dots");
+            } else {
+                assert!(
+                    rendered.contains("•••"),
+                    "non-silent prompt should render mask dots"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn details_render_and_sanitize_ask_password_metadata() {
+        let request = sample_request(Source::Sysagent, true);
+        let text = details(&request);
+        assert!(text.contains("Systemd requester PID 4242"));
+        assert!(text.contains("Systemd requester executable  /usr/bin/systemd-cryptsetup[31m"));
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("Systemd requester unit  systemd-cryptsetup@root.service"));
+        assert!(!text.contains('\u{202e}'));
+        assert!(text.contains("Systemd request ID  cryptsetup:/dev/vda2 next"));
+    }
 
     #[tokio::test]
     async fn resolving_a_draft_cannot_apply_its_remaining_keys_to_another_request() {

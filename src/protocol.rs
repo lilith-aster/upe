@@ -399,7 +399,7 @@ impl Write for FrameBuffer {
     }
 }
 
-pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(output: &mut W, body: T) -> Result<()> {
+pub fn encode<T: Serialize>(body: T) -> Result<Zeroizing<Vec<u8>>> {
     let mut frame = FrameBuffer::default();
     serde_json::to_writer(
         &mut frame,
@@ -409,7 +409,12 @@ pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(output: &mut W, body: T) 
         },
     )?;
     frame.write_all(b"\n")?;
-    tokio::time::timeout(IO_TIMEOUT, output.write_all(&frame.0))
+    Ok(frame.0)
+}
+
+pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(output: &mut W, body: T) -> Result<()> {
+    let frame = encode(body)?;
+    tokio::time::timeout(IO_TIMEOUT, output.write_all(&frame))
         .await
         .context("IPC write timed out")??;
     Ok(())

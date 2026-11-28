@@ -454,6 +454,13 @@ fn systemd_password_agent_drops_removed_queries_and_rejects_untrusted_metadata()
     let group_writable = AskQuery::new(&dir, "writable");
     group_writable.publish(std::process::id(), 0, "group writable query");
     std::fs::set_permissions(&group_writable.file, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let loose_socket = AskQuery::new(&dir, "loose-socket");
+    std::fs::set_permissions(
+        &loose_socket.socket_path,
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    loose_socket.publish(std::process::id(), 0, "loose socket query");
     let symlink = AskQuery::new(&dir, "socket-link");
     let different_socket = AskQuery::new(&dir, "other");
     std::fs::remove_file(&symlink.socket_path).unwrap();
@@ -528,6 +535,13 @@ fn systemd_password_applets_validate_arguments_and_sysagent_privilege() {
             .run(&["sysagent-worker", "--unexpected"])
             .status
             .success()
+    );
+    let worker = daemon.run(&["sysagent-worker"]);
+    assert!(!worker.status.success());
+    assert!(
+        String::from_utf8_lossy(&worker.stderr).contains("requires dropped credentials"),
+        "unexpected worker stderr: {}",
+        String::from_utf8_lossy(&worker.stderr)
     );
     let sysagent = daemon.run(&["upe-sysagent"]);
     if unsafe { libc::geteuid() } != 0 {

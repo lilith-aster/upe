@@ -1,7 +1,7 @@
 use crate::ask_password::{Decision, decision};
 use crate::client;
 use crate::protocol::{
-    COMMAND_FRAME, FrameReader, IO_TIMEOUT, Reply, Secret, Source, Status, Submission, send,
+    COMMAND_FRAME, FrameReader, IO_TIMEOUT, Reply, Secret, Source, Status, Submission, encode, send,
 };
 use anyhow::{Context, Result, ensure};
 use rustix::fd::OwnedFd;
@@ -49,7 +49,7 @@ async fn login_proxy<'a>(
         .await
 }
 
-async fn active_session(bus: &Connection) -> Result<ActiveSession> {
+async fn active_session(bus: &Connection) -> Result<Option<ActiveSession>> {
     let seat = login_proxy(
         bus,
         zbus::zvariant::ObjectPath::try_from(SEAT_PATH)?,
@@ -57,7 +57,9 @@ async fn active_session(bus: &Connection) -> Result<ActiveSession> {
     )
     .await?;
     let (id, path): (String, OwnedObjectPath) = seat.get_property("ActiveSession").await?;
-    ensure!(!id.is_empty(), "seat has no active session");
+    if id.is_empty() {
+        return Ok(None);
+    }
     let session = login_proxy(bus, path.clone(), "org.freedesktop.login1.Session").await?;
     let (uid, _): (u32, OwnedObjectPath) = session.get_property("User").await?;
     let (seat_id, _): (String, OwnedObjectPath) = session.get_property("Seat").await?;
@@ -65,16 +67,14 @@ async fn active_session(bus: &Connection) -> Result<ActiveSession> {
     let state: String = session.get_property("State").await?;
     let active = session.get_property::<bool>("Active").await?;
     let remote = session.get_property::<bool>("Remote").await?;
-    ensure!(
-        eligible_user_session(uid, &seat_id, &class, &state, active, remote),
-        "the active session is not an eligible local user session"
-    );
+    if !eligible_user_session(uid, &seat_id, &class, &state, active, remote) {
+        return Ok(None);
+    }
     let current: (String, OwnedObjectPath) = seat.get_property("ActiveSession").await?;
-    ensure!(
-        current.0 == id && current.1 == path,
-        "active seat session changed"
-    );
-    Ok(ActiveSession { id, path, uid })
+    if current.0 != id || current.1 != path {
+        return Ok(None);
+    }
+    Ok(Some(ActiveSession { id, path, uid }))
 }
 
 fn eligible_user_session(
@@ -97,18 +97,24 @@ fn eligible_user_session(
         && !remote
 }
 
-async fn selected_session(bus: &Connection) -> Option<ActiveSession> {
+async fn selected_session(bus: &Connection) -> Result<Option<ActiveSession>> {
     tokio::time::timeout(IO_TIMEOUT, active_session(bus))
         .await
-        .ok()?
-        .ok()
+        .context("logind query timed out")?
 }
 
-async fn session_changed(bus: &Connection, expected: &ActiveSession) {
+enum SessionChange {
+    Switched,
+    BusError,
+}
+
+async fn session_changed(bus: &Connection, expected: &ActiveSession) -> SessionChange {
     loop {
         tokio::time::sleep(CHECK_INTERVAL).await;
-        if selected_session(bus).await.as_ref() != Some(expected) {
-            return;
+        match selected_session(bus).await {
+            Ok(Some(current)) if current == *expected => continue,
+            Ok(_) => return SessionChange::Switched,
+            Err(_) => return SessionChange::BusError,
         }
     }
 }
@@ -129,46 +135,72 @@ pub async fn forward(submission: Submission) -> Option<Decision> {
         let Some(conn) = bus.as_ref() else {
             continue;
         };
-        let Some(session) = selected_session(conn).await else {
-            backoff = CHECK_INTERVAL;
-            // Drop cached bus if it might have disconnected; reconnect if needed.
-            if !conn.is_bus() {
-                bus = None;
+        let session = match selected_session(conn).await {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                backoff = CHECK_INTERVAL;
+                tokio::time::sleep(CHECK_INTERVAL).await;
+                continue;
             }
-            tokio::time::sleep(CHECK_INTERVAL).await;
-            continue;
+            Err(_) => {
+                // Reconnect on D-Bus transport, timeout, or broker restart errors.
+                bus = None;
+                backoff = CHECK_INTERVAL;
+                tokio::time::sleep(CHECK_INTERVAL).await;
+                continue;
+            }
         };
-        let result = tokio::select! {
+        enum Outcome {
+            Session(SessionChange),
+            Worker(Result<(Status, Option<Secret>)>),
+        }
+        let outcome = tokio::select! {
             biased;
-            _ = session_changed(conn, &session) => None,
-            result = invoke_worker(&session, &submission) => Some(result),
+            change = session_changed(conn, &session) => Outcome::Session(change),
+            result = invoke_worker(&session, &submission) => Outcome::Worker(result),
         };
-        match result {
-            None => {
+        match outcome {
+            Outcome::Session(SessionChange::Switched) => {
                 // Seat session switched while waiting; immediately try the new session.
                 backoff = CHECK_INTERVAL;
             }
-            Some(Ok((status, secret))) => {
-                if selected_session(conn).await.as_ref() == Some(&session) {
+            Outcome::Session(SessionChange::BusError) => {
+                bus = None;
+                backoff = CHECK_INTERVAL;
+                tokio::time::sleep(CHECK_INTERVAL).await;
+            }
+            Outcome::Worker(Ok((status, secret))) => match selected_session(conn).await {
+                Ok(Some(current)) if current == session => {
                     // Only deliver a decision when the same session still owns the seat.
                     return decision(Ok((status, secret)));
                 }
-                // Discard answer/denial from a session that lost the seat right as it replied.
-                backoff = CHECK_INTERVAL;
-            }
-            Some(Err(_)) => {
+                Ok(_) => {
+                    // Discard answer/denial from a session that lost the seat right as it replied.
+                    backoff = CHECK_INTERVAL;
+                }
+                Err(_) => {
+                    // Could not re-verify seat ownership; discard reply and reconnect.
+                    bus = None;
+                    backoff = CHECK_INTERVAL;
+                    tokio::time::sleep(CHECK_INTERVAL).await;
+                }
+            },
+            Outcome::Worker(Err(_)) => {
                 // The seat user may not run uped yet. Do not cancel the native
                 // system password prompt; back off while watching for seat changes.
-                let switched = tokio::select! {
+                let change = tokio::select! {
                     biased;
-                    _ = session_changed(conn, &session) => true,
-                    _ = tokio::time::sleep(backoff) => false,
+                    change = session_changed(conn, &session) => Some(change),
+                    _ = tokio::time::sleep(backoff) => None,
                 };
-                backoff = if switched {
-                    CHECK_INTERVAL
-                } else {
-                    (backoff * 2).min(MAX_RETRY_BACKOFF)
-                };
+                match change {
+                    Some(SessionChange::Switched) => backoff = CHECK_INTERVAL,
+                    Some(SessionChange::BusError) => {
+                        bus = None;
+                        backoff = CHECK_INTERVAL;
+                    }
+                    None => backoff = (backoff * 2).min(MAX_RETRY_BACKOFF),
+                }
             }
         }
     }
@@ -369,7 +401,8 @@ pub async fn worker(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "invalid systemd password worker request"
     );
     let (status, secret) = client::submit(submission).await?;
-    send(&mut tokio::io::stdout(), Reply::Outcome { status, secret }).await?;
+    let frame = encode(Reply::Outcome { status, secret })?;
+    client::stdout_bytes(&frame)?;
     Ok(())
 }
 

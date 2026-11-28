@@ -20,6 +20,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::{AbortHandle, JoinSet};
@@ -53,7 +54,7 @@ pub async fn run(mut args: impl Iterator<Item = OsString>, system: bool) -> Resu
             | WatchFlags::ONLYDIR,
     )?;
     // OwnedFd keeps the descriptor stable for the whole registration.
-    let notify = unsafe { AsyncFd::register(notify)? };
+    let notify = unsafe { AsyncFd::register_with_interest(notify, Interest::READABLE)? };
     let mut termination = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut jobs = JoinSet::new();
@@ -107,6 +108,7 @@ async fn wait_for_change(notify: &AsyncFd<OwnedFd>) -> Result<()> {
                 ),
                 "ask-password directory was removed"
             ),
+            Err(Errno::INTR) => continue,
             Err(Errno::AGAIN) => {
                 readiness.clear_ready();
                 return Ok(());
@@ -158,6 +160,7 @@ impl Directory {
     }
 
     fn requests(&self) -> Result<HashMap<OsString, FileIdentity>> {
+        trusted_directory(&self.fd, self.uid)?;
         let mut requests = HashMap::new();
         for entry in fs::Dir::read_from(&self.fd)? {
             let entry = entry?;
@@ -179,7 +182,7 @@ impl Directory {
 fn trusted_directory(fd: &OwnedFd, uid: u32) -> Result<()> {
     let stat = fs::fstat(fd)?;
     ensure!(
-        stat.st_uid == uid && stat.st_mode & 0o022 == 0,
+        stat.st_nlink > 0 && stat.st_uid == uid && stat.st_mode & 0o022 == 0,
         "ask-password directory ownership or permissions are unsafe"
     );
     Ok(())
@@ -243,12 +246,14 @@ impl Ask {
                 continue;
             }
             if line.starts_with('[') {
+                ensure!(line.ends_with(']'), "unclosed Ask section header");
                 in_ask = line == "[Ask]";
                 ensure!(!in_ask || !saw_ask, "duplicate Ask section");
                 saw_ask |= in_ask;
             } else if in_ask {
                 let (name, value) = line.split_once('=').context("invalid Ask assignment")?;
                 let name = name.trim();
+                ensure!(!name.is_empty(), "empty key in Ask section");
                 if matches!(
                     name,
                     "Socket"
@@ -365,7 +370,13 @@ impl Query {
             ask.socket.as_os_str() == directory.path.join(&socket_name).as_os_str(),
             "ask-password socket is outside the watched directory",
         );
-        let stat = directory.stat(&socket_name)?;
+        let socket_fd = fs::openat(
+            &directory.fd,
+            &socket_name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let stat = fs::fstat(&socket_fd)?;
         ensure!(
             trusted_entry(&stat, directory.uid, FileType::Socket) && stat.st_mode & 0o077 == 0,
             "ask-password socket ownership or permissions are unsafe",
@@ -373,12 +384,12 @@ impl Query {
         let socket_identity = FileIdentity::from(&stat);
         let socket = UnixDatagram::unbound()?;
         socket.set_nonblocking(true)?;
-        // Resolve the socket through the pinned directory and hold the connected
-        // endpoint, so a replaced path cannot receive a password.
-        socket.connect(directory.fd_path().join(&socket_name))?;
+        // Connect through the pinned O_PATH descriptor so no symlink or
+        // path replacement can divert a password.
+        socket.connect(format!("/proc/self/fd/{}", socket_fd.as_raw_fd()))?;
         let pid = pidfd_open(ask.pid, PidfdFlags::empty())?;
         // The registered pidfd is exclusively owned and stays open until Query drops.
-        let pid = unsafe { AsyncFd::register(pid)? };
+        let pid = unsafe { AsyncFd::register_with_interest(pid, Interest::READABLE)? };
         let query = Self {
             directory,
             name,
@@ -400,14 +411,15 @@ impl Query {
                 .ask
                 .not_after
                 .is_none_or(|value| !monotonic_remaining(value).is_zero())
-            && self
-                .directory
-                .stat(&self.name)
-                .is_ok_and(|stat| FileIdentity::from(&stat) == self.identity)
-            && self
-                .directory
-                .stat(&self.socket_name)
-                .is_ok_and(|stat| FileIdentity::from(&stat) == self.socket_identity)
+            && self.directory.stat(&self.name).is_ok_and(|stat| {
+                trusted_entry(&stat, self.directory.uid, FileType::RegularFile)
+                    && FileIdentity::from(&stat) == self.identity
+            })
+            && self.directory.stat(&self.socket_name).is_ok_and(|stat| {
+                trusted_entry(&stat, self.directory.uid, FileType::Socket)
+                    && stat.st_mode & 0o077 == 0
+                    && FileIdentity::from(&stat) == self.socket_identity
+            })
             && trusted_directory(&self.directory.fd, self.directory.uid).is_ok()
             && requester_owned_by(self.ask.pid, self.directory.uid)
     }
@@ -576,6 +588,9 @@ mod tests {
             "[Ask]\nPID=1\nSocket=/run/systemd/ask-password/sck.1\nSilent=maybe\n",
             "[Ask]\nPID=1\nSocket=/run/systemd/ask-password/sck.1\nNotAfter=-5\n",
             "[Ask]\nPID=1\nSocket=/run/systemd/ask-password/sck.1\nBadLine\n",
+            "[Ask\nPID=1\nSocket=/run/systemd/ask-password/sck.1\n",
+            "[Other\n[Ask]\nPID=1\nSocket=/run/systemd/ask-password/sck.1\n",
+            "[Ask]\n=value\nPID=1\nSocket=/run/systemd/ask-password/sck.1\n",
             "[Ask]\nPID=1\nSocket=/run/systemd/ask-password/sck.1\0\n",
         ];
         for text in cases {
@@ -641,5 +656,18 @@ mod tests {
         std::fs::hard_link(&file_path, temp.path().join("ask.hardlink")).unwrap();
         let stat = fs::statat(&dir_fd, "ask.ok", fs::AtFlags::SYMLINK_NOFOLLOW).unwrap();
         assert!(!trusted_entry(&stat, uid, FileType::RegularFile));
+
+        let removable = temp.path().join("ephemeral");
+        std::fs::create_dir(&removable).unwrap();
+        std::fs::set_permissions(&removable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let removable_fd = fs::open(
+            &removable,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert!(trusted_directory(&removable_fd, uid).is_ok());
+        std::fs::remove_dir(&removable).unwrap();
+        assert!(trusted_directory(&removable_fd, uid).is_err());
     }
 }
