@@ -7,6 +7,7 @@ mod daemon;
 mod logind;
 mod origin;
 mod pinentry;
+mod polkit;
 mod protocol;
 mod runtime;
 mod serve;
@@ -27,6 +28,7 @@ enum Applet {
     AskPassword,
     Sysagent,
     SysagentWorker,
+    PolkitAgent,
 }
 
 impl Applet {
@@ -39,6 +41,7 @@ impl Applet {
             "upe-ask-password-agent" | "ask-password-agent" => Some(Self::AskPassword),
             "upe-sysagent" | "sysagent" => Some(Self::Sysagent),
             "sysagent-worker" => Some(Self::SysagentWorker),
+            "upe-polkit-agent" | "polkit-agent" => Some(Self::PolkitAgent),
             _ => None,
         }
     }
@@ -80,6 +83,12 @@ async fn run() -> Result<()> {
         Some(Applet::Sysagent) => ask_password::run(args, true).await,
         Some(Applet::SysagentWorker) => sysagent::worker(args).await,
         Some(Applet::Pinentry) => pinentry::run(args).await,
+        Some(Applet::PolkitAgent) => {
+            polkit::Args::parse_from(
+                std::iter::once(OsString::from("upe-polkit-agent")).chain(args),
+            );
+            polkit::run().await
+        }
         Some(Applet::Tui) => {
             tui::Args::parse_from(std::iter::once(OsString::from("upe-tui")).chain(args));
             tui::run().await

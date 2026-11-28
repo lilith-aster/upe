@@ -455,6 +455,11 @@ fn validate_answer(request: &Request, secret: Option<&Secret>) -> Result<()> {
         (request.submission.kind == Kind::Secret) == secret.is_some(),
         "incorrect answer type for this request"
     );
+    if request.submission.source == Source::Polkit
+        && let Some(value) = secret
+    {
+        value.validate_polkit_response()?;
+    }
     if request.submission.source == Source::Askpass
         && let Some(value) = secret
     {
@@ -584,13 +589,22 @@ fn command_reply(result: Result<()>) -> Reply {
 
 pub async fn run(max_pending_secs: Option<u64>) -> Result<()> {
     let config = Config::load(max_pending_secs)?;
+    run_with_listeners(Listeners::open()?, config).await
+}
+
+#[cfg(test)]
+pub(crate) async fn run_in(dir: std::path::PathBuf, max_pending_secs: u64) -> Result<()> {
+    let config = Config::for_test(max_pending_secs)?;
+    run_with_listeners(Listeners::open_dir(dir)?, config).await
+}
+
+async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut desktop = logind::Desktop::default();
     let session = desktop.read().await;
     let (session_updates, mut sessions) = watch::channel(session);
     let desktop = tokio::spawn(desktop.monitor(session_updates));
-    let sockets = Listeners::open()?;
     let (dispatch, mut queued_jobs) = mpsc::unbounded_channel();
     let daemon = Arc::new(Daemon::new(config, session, dispatch));
     let requests = Arc::new(Semaphore::new(64));

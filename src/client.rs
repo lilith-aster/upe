@@ -2,16 +2,32 @@ use crate::protocol::{
     FrameReader, Frontend, IO_TIMEOUT, MAX_SECRET, MAX_TIMEOUT_SECS, REPLY_FRAME, Reply, Secret,
     Snapshot, Status, Submission, send,
 };
+#[cfg(test)]
+use crate::runtime::connect_in;
 use crate::runtime::{FRONTEND, REQUEST, connect};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fd::AsFd;
 use rustix::io::{Errno, read, write};
+#[cfg(test)]
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UnixStream;
 use zeroize::Zeroizing;
 
 pub async fn submit(request: Submission) -> Result<(Status, Option<Secret>)> {
+    submit_stream(connect(REQUEST).await?, request).await
+}
+
+#[cfg(test)]
+pub(crate) async fn submit_in(dir: &Path, request: Submission) -> Result<(Status, Option<Secret>)> {
+    submit_stream(connect_in(dir, REQUEST).await?, request).await
+}
+
+async fn submit_stream(
+    mut stream: UnixStream,
+    request: Submission,
+) -> Result<(Status, Option<Secret>)> {
     request.validate()?;
     let timeout = request
         .timeout_secs
@@ -22,7 +38,6 @@ pub async fn submit(request: Submission) -> Result<(Status, Option<Secret>)> {
         .map(crate::protocol::monotonic_remaining)
         .unwrap_or(Duration::MAX)
         .min(Duration::from_secs(timeout));
-    let mut stream = connect(REQUEST).await?;
     send(&mut stream, request).await?;
     let reply = tokio::time::timeout(
         timeout + IO_TIMEOUT,
@@ -38,7 +53,15 @@ pub async fn submit(request: Submission) -> Result<(Status, Option<Secret>)> {
 }
 
 pub async fn command(command: Frontend) -> Result<Reply> {
-    let mut stream = connect(FRONTEND).await?;
+    command_stream(connect(FRONTEND).await?, command).await
+}
+
+#[cfg(test)]
+pub(crate) async fn command_in(dir: &Path, command: Frontend) -> Result<Reply> {
+    command_stream(connect_in(dir, FRONTEND).await?, command).await
+}
+
+async fn command_stream(mut stream: UnixStream, command: Frontend) -> Result<Reply> {
     send(&mut stream, command).await?;
     reply(&mut FrameReader::new(stream)).await
 }
@@ -50,8 +73,24 @@ pub async fn change(request: Frontend) -> Result<()> {
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn change_in(dir: &Path, request: Frontend) -> Result<()> {
+    match command_in(dir, request).await? {
+        Reply::Ack => Ok(()),
+        _ => bail!("unexpected reply from uped"),
+    }
+}
+
 pub async fn snapshot() -> Result<Arc<Snapshot>> {
     match command(Frontend::Snapshot).await? {
+        Reply::Snapshot { snapshot } => Ok(snapshot),
+        _ => bail!("unexpected reply from uped"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn snapshot_in(dir: &Path) -> Result<Arc<Snapshot>> {
+    match command_in(dir, Frontend::Snapshot).await? {
         Reply::Snapshot { snapshot } => Ok(snapshot),
         _ => bail!("unexpected reply from uped"),
     }

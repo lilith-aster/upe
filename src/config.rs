@@ -139,6 +139,11 @@ impl Config {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(max_pending_secs: u64) -> Result<Self> {
+        Self::new(Settings::default(), Some(max_pending_secs))
+    }
+
     fn read(path: &Path, max_pending_override: Option<u64>) -> Result<Self> {
         let read = std::fs::read_to_string(path);
         let settings = match read {

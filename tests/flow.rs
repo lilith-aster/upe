@@ -986,3 +986,75 @@ fn systemd_password_applets_validate_arguments_and_sysagent_privilege() {
         );
     }
 }
+
+#[test]
+fn invalid_pam_answers_leave_the_request_pending() {
+    let daemon = Daemon::start();
+    let mut requester =
+        std::os::unix::net::UnixStream::connect(daemon.dir.path().join("upe/request.sock"))
+            .unwrap();
+    requester
+        .write_all(
+            b"{\"version\":1,\"body\":{\"kind\":\"secret\",\"source\":\"polkit\",\"prompt\":\"test PAM answer\",\"description\":\"\",\"title\":\"\",\"error\":\"\",\"context\":{}}}\n",
+        )
+        .unwrap();
+    let request = daemon.request("test PAM answer");
+    let id = request["id"].as_str().unwrap();
+    assert!(!daemon.answer(id, b"one\ntwo").status.success());
+    assert!(!daemon.answer(id, &vec![b'a'; 511]).status.success());
+    assert!(daemon.answer(id, &vec![b'a'; 510]).status.success());
+}
+
+#[test]
+fn routes_match_polkit_action_and_ask_password_sources_to_serve() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[serve.polkit_exec]
+mode = "exec"
+command = ["sh", "-c", 'test "$UPE_SOURCE|$UPE_POLKIT_ACTION" = "polkit|org.freedesktop.systemd1.manage-units" || exit 11; printf "polkit-pass\n"']
+
+[serve.askpass_exec]
+mode = "exec"
+command = ["sh", "-c", 'test "$UPE_SOURCE" = "ask-password" || exit 12; printf "systemd-pass\n"']
+
+[[route]]
+match = { source = "polkit", polkit_action = "org.freedesktop.systemd1.manage-units" }
+to = ["serve:polkit_exec"]
+
+[[route]]
+match = { source = "ask-password" }
+to = ["serve:askpass_exec"]
+"#,
+        ),
+    );
+
+    let mut polkit_req =
+        std::os::unix::net::UnixStream::connect(daemon.dir.path().join("upe/request.sock"))
+            .unwrap();
+    polkit_req
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    polkit_req
+        .write_all(
+            b"{\"version\":1,\"body\":{\"kind\":\"secret\",\"source\":\"polkit\",\"prompt\":\"Password:\",\"description\":\"Manage units\",\"title\":\"\",\"error\":\"\",\"context\":{\"polkit_action\":\"org.freedesktop.systemd1.manage-units\"}}}\n",
+        )
+        .unwrap();
+    let mut reader = BufReader::new(polkit_req);
+    let reply = read_reply(&mut reader);
+    assert_eq!(reply["outcome"]["status"], "answered");
+    let secret_bytes: Vec<u8> = reply["outcome"]["secret"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u8)
+        .collect();
+    assert_eq!(secret_bytes, b"polkit-pass");
+
+    let dir = daemon.dir.path().join("systemd/ask-password");
+    let query = AskQuery::new(&dir, "routed");
+    query.publish(std::process::id(), 0, "routed systemd query");
+    let _agent = ChildGuard(daemon.command().arg("ask-password-agent").spawn().unwrap());
+    assert_eq!(query.receive(), b"+systemd-pass");
+}

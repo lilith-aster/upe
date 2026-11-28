@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use zeroize::{Zeroize, Zeroizing};
 pub const MAX_SECRET: usize = 8192;
 // systemd reads one prefix byte plus at most LINE_MAX password bytes.
 pub const MAX_SYSTEMD_PASSWORD_SECRET: usize = 2048;
+// Linux-PAM leaves room for a newline and the C terminator in its 512-byte buffer.
+const MAX_POLKIT_SECRET: usize = 510;
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 pub const COMMAND_FRAME: usize = 128 * 1024;
@@ -34,6 +37,7 @@ pub enum Source {
     Askpass,
     AskPassword,
     Sysagent,
+    Polkit,
 }
 
 impl Source {
@@ -44,6 +48,7 @@ impl Source {
             Self::Askpass => "askpass",
             Self::AskPassword => "ask-password",
             Self::Sysagent => "sysagent",
+            Self::Polkit => "polkit",
         }
     }
 }
@@ -88,6 +93,8 @@ pub struct ContextHint {
     pub polkit_action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_password: Option<AskPasswordHint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub polkit_details: BTreeMap<String, String>,
 }
 
 impl ContextHint {
@@ -100,6 +107,7 @@ impl ContextHint {
             keyinfo: None,
             polkit_action: None,
             ask_password: None,
+            polkit_details: BTreeMap::new(),
         }
     }
 }
@@ -162,6 +170,20 @@ impl Submission {
         {
             ensure!(field.len() <= 4096, "request text exceeds 4096 bytes");
         }
+        ensure!(
+            context.polkit_details.len() <= 64
+                && context
+                    .polkit_details
+                    .iter()
+                    .all(|(key, value)| key.len() <= 4096 && value.len() <= 4096)
+                && context
+                    .polkit_details
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum::<usize>()
+                    <= 8192,
+            "polkit details exceed request limits"
+        );
         ensure!(
             self.timeout_secs.is_none_or(|secs| secs > 0),
             "request timeout must be positive"
@@ -317,6 +339,18 @@ impl Secret {
 
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    pub fn validate_polkit_response(&self) -> Result<()> {
+        ensure!(
+            self.bytes().len() <= MAX_POLKIT_SECRET,
+            "polkit response exceeds {MAX_POLKIT_SECRET} bytes"
+        );
+        ensure!(
+            !self.bytes().contains(&b'\n'),
+            "polkit requires a single-line response"
+        );
+        Ok(())
     }
 }
 

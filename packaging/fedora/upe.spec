@@ -13,7 +13,7 @@ BuildRequires:  rust >= 1.89
 BuildRequires:  systemd-rpm-macros
 
 %description
-upe forwards GnuPG pinentry, askpass, and systemd password prompts to a per-user daemon.
+upe forwards GnuPG pinentry, askpass, polkit, and systemd password prompts to a per-user daemon.
 A terminal interface and CLI can approve requests locally or over SSH.
 
 %prep
@@ -24,13 +24,15 @@ cargo build --release --locked --target-dir target
 
 %install
 install -Dpm 0755 target/release/upe %{buildroot}%{_bindir}/upe
-for applet in uped upe-tui upe-pinentry upe-askpass upe-ask-password-agent upe-sysagent; do
+for applet in uped upe-tui upe-pinentry upe-askpass upe-polkit-agent upe-ask-password-agent upe-sysagent; do
     ln -s upe %{buildroot}%{_bindir}/"$applet"
 done
 
 install -Dpm 0644 systemd/uped.socket %{buildroot}%{_userunitdir}/uped.socket
 install -pm 0644 systemd/uped.service %{buildroot}%{_userunitdir}/uped.service
 sed -i 's|^ExecStart=.*|ExecStart=%{_bindir}/uped|' %{buildroot}%{_userunitdir}/uped.service
+install -pm 0644 systemd/upe-polkit-agent.service %{buildroot}%{_userunitdir}/upe-polkit-agent.service
+sed -i 's|^ExecStart=.*|ExecStart=%{_bindir}/upe-polkit-agent|' %{buildroot}%{_userunitdir}/upe-polkit-agent.service
 install -pm 0644 systemd/upe-ask-password-agent.service %{buildroot}%{_userunitdir}/upe-ask-password-agent.service
 sed -i 's|^ExecStart=.*|ExecStart=%{_bindir}/upe-ask-password-agent|' %{buildroot}%{_userunitdir}/upe-ask-password-agent.service
 install -Dpm 0644 systemd/upe-sysagent.service %{buildroot}%{_unitdir}/upe-sysagent.service
@@ -44,10 +46,11 @@ cargo test --locked --target-dir target
 %systemd_post upe-sysagent.service
 
 %preun
-%systemd_user_preun uped.socket uped.service upe-ask-password-agent.service
+%systemd_user_preun uped.socket uped.service upe-polkit-agent.service upe-ask-password-agent.service
 %systemd_preun upe-sysagent.service
 
 %postun
+%systemd_user_postun_with_restart uped.service upe-polkit-agent.service upe-ask-password-agent.service
 %systemd_postun_with_restart upe-sysagent.service
 
 %files
@@ -57,10 +60,12 @@ cargo test --locked --target-dir target
 %{_bindir}/upe-tui
 %{_bindir}/upe-pinentry
 %{_bindir}/upe-askpass
+%{_bindir}/upe-polkit-agent
 %{_bindir}/upe-ask-password-agent
 %{_bindir}/upe-sysagent
 %{_userunitdir}/uped.service
 %{_userunitdir}/uped.socket
+%{_userunitdir}/upe-polkit-agent.service
 %{_userunitdir}/upe-ask-password-agent.service
 %{_unitdir}/upe-sysagent.service
 
