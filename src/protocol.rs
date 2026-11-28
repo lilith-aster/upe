@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -9,6 +10,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_SECRET: usize = 8192;
+// Linux-PAM leaves room for a newline and the C terminator in its 512-byte buffer.
+const MAX_POLKIT_SECRET: usize = 510;
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 pub const COMMAND_FRAME: usize = 128 * 1024;
@@ -30,6 +33,7 @@ pub enum Source {
     Cli,
     Pinentry,
     Askpass,
+    Polkit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,10 @@ pub struct ContextHint {
     pub display: Option<String>,
     pub wayland_display: Option<String>,
     pub keyinfo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polkit_action: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub polkit_details: BTreeMap<String, String>,
 }
 
 impl ContextHint {
@@ -66,6 +74,8 @@ impl ContextHint {
             display: std::env::var("DISPLAY").ok(),
             wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
             keyinfo: None,
+            polkit_action: None,
+            polkit_details: BTreeMap::new(),
         }
     }
 }
@@ -108,12 +118,27 @@ impl Submission {
             context.display.as_ref(),
             context.wayland_display.as_ref(),
             context.keyinfo.as_ref(),
+            context.polkit_action.as_ref(),
         ]
         .into_iter()
         .flatten()
         {
             ensure!(field.len() <= 4096, "request text exceeds 4096 bytes");
         }
+        ensure!(
+            context.polkit_details.len() <= 64
+                && context
+                    .polkit_details
+                    .iter()
+                    .all(|(key, value)| key.len() <= 4096 && value.len() <= 4096)
+                && context
+                    .polkit_details
+                    .iter()
+                    .map(|(key, value)| key.len() + value.len())
+                    .sum::<usize>()
+                    <= 8192,
+            "polkit details exceed request limits"
+        );
         ensure!(
             self.timeout_secs.is_none_or(|secs| secs > 0),
             "request timeout must be positive"
@@ -236,6 +261,18 @@ impl Secret {
 
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    pub fn validate_polkit_response(&self) -> Result<()> {
+        ensure!(
+            self.bytes().len() <= MAX_POLKIT_SECRET,
+            "polkit response exceeds {MAX_POLKIT_SECRET} bytes"
+        );
+        ensure!(
+            !self.bytes().contains(&b'\n'),
+            "polkit requires a single-line response"
+        );
+        Ok(())
     }
 }
 

@@ -4,6 +4,7 @@ mod client;
 mod daemon;
 mod origin;
 mod pinentry;
+mod polkit;
 mod protocol;
 mod runtime;
 mod tui;
@@ -19,6 +20,7 @@ enum Applet {
     Tui,
     Pinentry,
     Askpass,
+    PolkitAgent,
 }
 
 impl Applet {
@@ -28,6 +30,7 @@ impl Applet {
             "upe-tui" | "tui" => Some(Self::Tui),
             "upe-pinentry" | "pinentry" => Some(Self::Pinentry),
             "upe-askpass" | "askpass" => Some(Self::Askpass),
+            "upe-polkit-agent" | "polkit-agent" => Some(Self::PolkitAgent),
             _ => None,
         }
     }
@@ -66,6 +69,12 @@ async fn run() -> Result<()> {
         }
         Some(Applet::Askpass) => askpass::run(args).await,
         Some(Applet::Pinentry) => pinentry::run(args).await,
+        Some(Applet::PolkitAgent) => {
+            polkit::Args::parse_from(
+                std::iter::once(OsString::from("upe-polkit-agent")).chain(args),
+            );
+            polkit::run().await
+        }
         Some(Applet::Tui) => {
             tui::Args::parse_from(std::iter::once(OsString::from("upe-tui")).chain(args));
             tui::run().await

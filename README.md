@@ -24,11 +24,12 @@ RPM 将命令安装在 `/usr/bin`。接入 GnuPG、SSH、sudo 或 Git 时，使�
 ```sh
 cargo build --release --locked
 install -Dm755 target/release/upe ~/.local/bin/upe
-for applet in uped upe-tui upe-pinentry upe-askpass; do
+for applet in uped upe-tui upe-pinentry upe-askpass upe-polkit-agent; do
     ln -s upe ~/.local/bin/"$applet"
 done
 install -Dm644 systemd/uped.socket ~/.config/systemd/user/uped.socket
 install -Dm644 systemd/uped.service ~/.config/systemd/user/uped.service
+install -Dm644 systemd/upe-polkit-agent.service ~/.config/systemd/user/upe-polkit-agent.service
 systemctl --user daemon-reload
 systemctl --user enable --now uped.socket
 ```
@@ -72,4 +73,20 @@ export GIT_ASKPASS="$HOME/.local/bin/upe-askpass"
 
 `ssh-add -c` 的确认由 ssh-agent 发起。askpass 的密码须为单行，最长 1022 字节。运行 ssh-agent 的环境也需要有上述 SSH askpass 设置。
 
-当前前端以 Unix 套接字凭据校验 UID。同 UID 且能访问套接字的进程可以提交和回答请求。请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道。M2 起的 serve、图形会话状态及 cgroup 准入，以及后续的 polkit 和 systemd-ask-password 接入，仍按原项目计划推进。
+### polkit（Niri 或其他图形会话）
+
+`upe-polkit-agent` 在系统总线向 polkit 注册到同一用户的本地图形会话，把 PAM 对话转发给 `uped`。如果 polkit 提供了当前用户身份，agent 优先选它，否则使用首个可解析的 Unix 用户身份。每轮输入都显示认证用户、操作和 PAM 提示，并按照密码输入处理。系统需安装 polkit。agent 优先连接 `/run/polkit/agent-helper.socket`，也支持发行版安装的 setuid helper。
+
+在 Niri 中使用 `niri-session` 或由登录管理器启动的图形会话。关闭该会话里原有的 polkit agent，包括 Niri `spawn-at-startup`、桌面 shell 内置 agent 和已启用的同类用户单元。polkit 每个会话只接受一个 agent。从图形会话内的终端执行以下命令：
+
+```sh
+systemctl --user import-environment XDG_SESSION_ID WAYLAND_DISPLAY
+systemctl --user enable --now upe-polkit-agent.service
+systemctl --user status upe-polkit-agent.service
+```
+
+`XDG_SESSION_ID` 应是 `loginctl` 中当前本地图形会话的 ID。若启动器未在每次登录时把两个变量传给 systemd 用户管理器，可在当前图形会话环境中依次执行导入和重启。使用 `niri-session` 启动前也可以先导入 `XDG_SESSION_ID`，由 Niri 在启动时导入 `WAYLAND_DISPLAY`。详情见 [Niri 的会话启动文档](https://github.com/niri-wm/niri/wiki/Getting-Started)。
+
+查看注册失败原因可用 `journalctl --user -u upe-polkit-agent.service -b`。由已有 polkit 规则直接允许的操作不会弹出认证请求。请求发出进程的 PID 并非 BeginAuthentication 的独立字段，列表中的内核进程信息指向 `upe-polkit-agent`，可用操作 ID 和 polkit 提供的详情辨认请求。
+
+当前前端以 Unix 套接字凭据校验 UID。同 UID 且能访问套接字的进程可以提交和回答请求。请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道。M2 起的 serve、图形会话状态及 cgroup 准入，以及后续的 systemd-ask-password 接入，仍按原项目计划推进。

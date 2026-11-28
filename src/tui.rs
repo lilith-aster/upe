@@ -430,6 +430,7 @@ fn details(request: &Request) -> String {
         ("Unit", &origin.unit),
         ("Cgroup", &origin.cgroup),
         ("Key", &submission.context.keyinfo),
+        ("Polkit action", &submission.context.polkit_action),
         ("GPG_TTY", &submission.context.gpg_tty),
         ("SSH_CONNECTION", &submission.context.ssh_connection),
         ("DISPLAY", &submission.context.display),
@@ -438,6 +439,9 @@ fn details(request: &Request) -> String {
         if let Some(value) = value {
             lines.push(format!("{label}  {}", printable(value)));
         }
+    }
+    for (key, value) in &submission.context.polkit_details {
+        lines.push(format!("{}  {}", printable(key), printable(value)));
     }
     lines.join("\n")
 }
@@ -567,5 +571,35 @@ mod tests {
             .unwrap();
         assert!(app.input.is_none());
         assert!(app.selected().is_none());
+    }
+
+    #[test]
+    fn details_render_polkit_action_and_sanitized_details() {
+        let mut submission = Submission::new(Kind::Secret, Source::Polkit, "Password:".to_owned());
+        submission.title = "Authentication as alice".to_owned();
+        submission.description = "Manage system services".to_owned();
+        submission.context.polkit_action = Some("org.freedesktop.systemd1.manage-units".to_owned());
+        submission
+            .context
+            .polkit_details
+            .insert("unit".to_owned(), "sshd.service\x1b[31m\nnext".to_owned());
+        let request = Request {
+            id: Uuid::new_v4(),
+            submission,
+            origin: Origin {
+                pid: Some(42),
+                exe: Some("/usr/bin/upe-polkit-agent".to_owned()),
+                cgroup: None,
+                unit: Some("upe-polkit-agent.service".to_owned()),
+                parent_exe: None,
+            },
+            created_ms: 0,
+            deadline_ms: 0,
+            state: Status::Pending,
+        };
+        let rendered = details(&request);
+        assert!(rendered.contains("Polkit action  org.freedesktop.systemd1.manage-units"));
+        assert!(rendered.contains("unit  sshd.service[31m next"));
+        assert!(!rendered.contains('\x1b'));
     }
 }

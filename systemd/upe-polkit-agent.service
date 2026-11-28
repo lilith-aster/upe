@@ -1,0 +1,13 @@
+[Unit]
+Description=Unified Pin Entry polkit authentication agent
+Requires=uped.socket
+After=uped.socket graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/upe-polkit-agent
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=graphical-session.target

@@ -280,3 +280,21 @@ fn an_answer_fails_when_the_requester_cannot_receive_it() {
     assert_eq!(history["status"], "cancelled");
     assert!(history["channel"].is_null());
 }
+
+#[test]
+fn invalid_pam_answers_leave_the_request_pending() {
+    let daemon = Daemon::start();
+    let mut requester =
+        std::os::unix::net::UnixStream::connect(daemon.dir.path().join("upe/request.sock"))
+            .unwrap();
+    requester
+        .write_all(
+            b"{\"version\":1,\"body\":{\"kind\":\"secret\",\"source\":\"polkit\",\"prompt\":\"test PAM answer\",\"description\":\"\",\"title\":\"\",\"error\":\"\",\"context\":{}}}\n",
+        )
+        .unwrap();
+    let request = daemon.request("test PAM answer");
+    let id = request["id"].as_str().unwrap();
+    assert!(!daemon.answer(id, b"one\ntwo").status.success());
+    assert!(!daemon.answer(id, &vec![b'a'; 511]).status.success());
+    assert!(daemon.answer(id, &vec![b'a'; 510]).status.success());
+}

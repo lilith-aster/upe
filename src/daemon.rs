@@ -217,6 +217,11 @@ impl Daemon {
                 (pending.request.submission.kind == Kind::Secret) == secret.is_some(),
                 "incorrect answer type for this request"
             );
+            if pending.request.submission.source == crate::protocol::Source::Polkit
+                && let Some(value) = &secret
+            {
+                value.validate_polkit_response()?;
+            }
             if pending.request.submission.source == crate::protocol::Source::Askpass
                 && let Some(value) = &secret
             {
