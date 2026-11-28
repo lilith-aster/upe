@@ -293,7 +293,18 @@ impl App {
                 width,
                 5,
             );
-            let dots = bytes.iter().filter(|&&byte| byte & 0xc0 != 0x80).count();
+            let silent = self
+                .snapshot
+                .pending
+                .iter()
+                .find(|request| request.id == *id)
+                .and_then(|request| request.submission.context.ask_password.as_ref())
+                .is_some_and(|hint| hint.silent);
+            let dots = if silent {
+                0
+            } else {
+                bytes.iter().filter(|&&byte| byte & 0xc0 != 0x80).count()
+            };
             let visible = dots.min(width.saturating_sub(4) as usize);
             let mask = format!(
                 "  {}{}",
@@ -437,6 +448,18 @@ fn details(request: &Request) -> String {
     ] {
         if let Some(value) = value {
             lines.push(format!("{label}  {}", printable(value)));
+        }
+    }
+    if let Some(hint) = &submission.context.ask_password {
+        lines.push(format!("Systemd requester PID {}", hint.pid));
+        for (label, value) in [
+            ("Systemd requester executable", &hint.exe),
+            ("Systemd requester unit", &hint.unit),
+            ("Systemd request ID", &hint.id),
+        ] {
+            if let Some(value) = value {
+                lines.push(format!("{label}  {}", printable(value)));
+            }
         }
     }
     lines.join("\n")

@@ -12,13 +12,17 @@ use tokio::net::{UnixListener, UnixStream};
 pub const REQUEST: &str = "request.sock";
 pub const FRONTEND: &str = "frontend.sock";
 
-pub fn directory() -> Result<PathBuf> {
+pub fn user_runtime_dir() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", geteuid().as_raw())));
     ensure!(base.is_absolute(), "XDG_RUNTIME_DIR must be absolute");
-    Ok(base.join("upe"))
+    Ok(base)
+}
+
+pub fn directory() -> Result<PathBuf> {
+    Ok(user_runtime_dir()?.join("upe"))
 }
 
 fn check_directory(path: &Path) -> Result<()> {

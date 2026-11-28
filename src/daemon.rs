@@ -1,7 +1,8 @@
 use crate::origin;
 use crate::protocol::{
-    COMMAND_FRAME, Channel, Frontend, History, IO_TIMEOUT, Kind, MAX_TIMEOUT_SECS, Reply, Request,
-    Secret, Snapshot, Status, Submission, TuiState, now_ms, send,
+    COMMAND_FRAME, Channel, Frontend, History, IO_TIMEOUT, Kind, MAX_SYSTEMD_PASSWORD_SECRET,
+    MAX_TIMEOUT_SECS, Reply, Request, Secret, Snapshot, Source, Status, Submission, TuiState,
+    now_ms, send,
 };
 use crate::runtime::{Listeners, peer_pid};
 use anyhow::{Context, Result, bail, ensure};
@@ -85,7 +86,7 @@ impl Daemon {
         &self,
         submission: Submission,
         pid: Option<i32>,
-    ) -> Result<(Uuid, Instant, oneshot::Receiver<Outcome>)> {
+    ) -> Result<(Uuid, Instant, Option<u64>, oneshot::Receiver<Outcome>)> {
         submission.validate()?;
         let origin = origin::inspect(pid);
         let mut state = self.state();
@@ -103,7 +104,12 @@ impl Daemon {
             .timeout_secs
             .unwrap_or(self.max_pending_secs)
             .min(self.max_pending_secs);
-        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let not_after = submission.not_after_monotonic_usec;
+        let duration = not_after
+            .map(crate::protocol::monotonic_remaining)
+            .unwrap_or(Duration::MAX)
+            .min(Duration::from_secs(seconds));
+        let deadline = Instant::now() + duration;
         let created_ms = now_ms();
         let (response, receiver) = oneshot::channel();
         let request = Request {
@@ -111,7 +117,7 @@ impl Daemon {
             origin,
             submission,
             created_ms,
-            deadline_ms: created_ms + seconds * 1000,
+            deadline_ms: created_ms.saturating_add(duration.as_millis() as u64),
             state: Status::Pending,
         };
         state.pending.insert(
@@ -123,7 +129,7 @@ impl Daemon {
             },
         );
         self.publish(&state);
-        Ok((id, deadline, receiver))
+        Ok((id, deadline, not_after, receiver))
     }
 
     fn finish(&self, state: &mut State, id: Uuid, status: Status, answer: Option<Answer>) {
@@ -217,7 +223,7 @@ impl Daemon {
                 (pending.request.submission.kind == Kind::Secret) == secret.is_some(),
                 "incorrect answer type for this request"
             );
-            if pending.request.submission.source == crate::protocol::Source::Askpass
+            if pending.request.submission.source == Source::Askpass
                 && let Some(value) = &secret
             {
                 ensure!(
@@ -230,6 +236,16 @@ impl Daemon {
                         .iter()
                         .any(|byte| matches!(byte, b'\r' | b'\n')),
                     "askpass requires a single-line secret"
+                );
+            }
+            if matches!(
+                pending.request.submission.source,
+                Source::AskPassword | Source::Sysagent
+            ) && let Some(value) = &secret
+            {
+                ensure!(
+                    value.bytes().len() <= MAX_SYSTEMD_PASSWORD_SECRET,
+                    "systemd password exceeds {MAX_SYSTEMD_PASSWORD_SECRET} bytes"
                 );
             }
         }
@@ -324,16 +340,21 @@ async fn submit(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> {
     let (reader, mut writer) = stream.split();
     let mut reader = crate::protocol::FrameReader::new(reader);
     let command = tokio::time::timeout(IO_TIMEOUT, reader.receive(COMMAND_FRAME)).await?;
-    let (id, deadline, mut response) = match command.and_then(|cmd| daemon.enqueue(cmd, pid)) {
-        Ok(pending) => pending,
-        Err(error) => return send(&mut writer, error_reply(error)).await,
-    };
+    let (id, deadline, not_after, mut response) =
+        match command.and_then(|cmd| daemon.enqueue(cmd, pid)) {
+            Ok(pending) => pending,
+            Err(error) => return send(&mut writer, error_reply(error)).await,
+        };
     let outcome = tokio::select! {
         biased;
         result = &mut response => result?,
         _ = reader.wait_for_peer() => {
             drop(response);
-            daemon.finish(&mut daemon.state(), id, Status::Cancelled, None);
+            let expired = Instant::now() >= deadline
+                || not_after
+                    .is_some_and(|value| crate::protocol::monotonic_remaining(value).is_zero());
+            let status = if expired { Status::Expired } else { Status::Cancelled };
+            daemon.finish(&mut daemon.state(), id, status, None);
             return Ok(());
         }
         _ = tokio::time::sleep_until(deadline) => {

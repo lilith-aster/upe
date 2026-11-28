@@ -17,10 +17,15 @@ pub async fn submit(request: Submission) -> Result<(Status, Option<Secret>)> {
         .timeout_secs
         .unwrap_or(MAX_TIMEOUT_SECS)
         .min(MAX_TIMEOUT_SECS);
+    let timeout = request
+        .not_after_monotonic_usec
+        .map(crate::protocol::monotonic_remaining)
+        .unwrap_or(Duration::MAX)
+        .min(Duration::from_secs(timeout));
     let mut stream = connect(REQUEST).await?;
     send(&mut stream, request).await?;
     let reply = tokio::time::timeout(
-        Duration::from_secs(timeout) + IO_TIMEOUT,
+        timeout + IO_TIMEOUT,
         FrameReader::new(stream).receive(REPLY_FRAME),
     )
     .await

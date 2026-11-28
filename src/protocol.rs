@@ -9,6 +9,8 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_SECRET: usize = 8192;
+// systemd reads one prefix byte plus at most LINE_MAX password bytes.
+pub const MAX_SYSTEMD_PASSWORD_SECRET: usize = 2048;
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 pub const COMMAND_FRAME: usize = 128 * 1024;
@@ -30,6 +32,8 @@ pub enum Source {
     Cli,
     Pinentry,
     Askpass,
+    AskPassword,
+    Sysagent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,8 @@ pub struct ContextHint {
     pub display: Option<String>,
     pub wayland_display: Option<String>,
     pub keyinfo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_password: Option<AskPasswordHint>,
 }
 
 impl ContextHint {
@@ -66,8 +72,19 @@ impl ContextHint {
             display: std::env::var("DISPLAY").ok(),
             wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
             keyinfo: None,
+            ask_password: None,
         }
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AskPasswordHint {
+    pub pid: i32,
+    pub exe: Option<String>,
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub silent: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,6 +96,8 @@ pub struct Submission {
     pub title: String,
     pub error: String,
     pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after_monotonic_usec: Option<u64>,
     pub context: ContextHint,
 }
 
@@ -92,6 +111,7 @@ impl Submission {
             title: String::new(),
             error: String::new(),
             timeout_secs: None,
+            not_after_monotonic_usec: None,
             context: ContextHint::from_env(),
         }
     }
@@ -118,8 +138,32 @@ impl Submission {
             self.timeout_secs.is_none_or(|secs| secs > 0),
             "request timeout must be positive"
         );
+        if let Some(hint) = &context.ask_password {
+            ensure!(hint.pid > 0, "invalid ask-password requester PID");
+            for field in [hint.exe.as_ref(), hint.unit.as_ref(), hint.id.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                ensure!(field.len() <= 4096, "request text exceeds 4096 bytes");
+            }
+        }
+        if self.not_after_monotonic_usec.is_some() || context.ask_password.is_some() {
+            ensure!(
+                matches!(self.source, Source::AskPassword | Source::Sysagent),
+                "ask-password metadata requires an ask-password source"
+            );
+        }
         Ok(())
     }
+}
+
+pub fn monotonic_remaining(deadline_usec: u64) -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    let clock = clock_gettime(ClockId::Monotonic);
+    let now_usec = (clock.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(clock.tv_nsec.max(0) as u64 / 1_000);
+    Duration::from_micros(deadline_usec.saturating_sub(now_usec))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
