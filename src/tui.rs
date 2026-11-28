@@ -255,10 +255,17 @@ impl App {
         .areas(area);
         frame.render_widget(
             Line::from(format!(
-                " upe  |  away {}  |  {} TUI ({} remote)",
+                " upe  |  away {}  |  {} TUI ({} remote)  |  desktop {}",
                 if self.snapshot.away { "on" } else { "off" },
                 self.snapshot.tui.count,
                 self.snapshot.tui.remote_count,
+                if self.snapshot.session.locked {
+                    "locked"
+                } else if self.snapshot.session.active {
+                    "active"
+                } else {
+                    "inactive"
+                },
             ))
             .bold(),
             header,

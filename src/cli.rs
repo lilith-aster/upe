@@ -62,8 +62,8 @@ enum Away {
 #[derive(Parser)]
 #[command(name = "uped", version, about = "Run the upe user daemon")]
 pub struct DaemonArgs {
-    #[arg(long, env = "UPE_MAX_PENDING_SECS", default_value_t = crate::protocol::DEFAULT_TIMEOUT_SECS)]
-    pub max_pending_secs: u64,
+    #[arg(long, env = "UPE_MAX_PENDING_SECS")]
+    pub max_pending_secs: Option<u64>,
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
@@ -91,6 +91,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string(&snapshot)?);
             } else {
                 println!("pending {}", snapshot.pending.len());
+                println!("session.active {}", snapshot.session.active);
+                println!("session.locked {}", snapshot.session.locked);
+                println!("idle {}", snapshot.session.idle);
                 println!("away {}", if snapshot.away { "on" } else { "off" });
                 if let Some(until) = snapshot.away_until_ms {
                     println!(

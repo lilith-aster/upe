@@ -1,6 +1,6 @@
 # upe
 
-upe 将 GnuPG pinentry 和 SSH、sudo、Git 的 askpass 提示交给用户级 `uped`。可以在本机终端或 SSH 会话中的 `upe-tui` 查看请求、确认或输入密码。第一版覆盖项目计划的 M0 和 M1。
+upe 将 GnuPG pinentry 和 SSH、sudo、Git 的 askpass 提示交给用户级 `uped`。可以在本机终端或 SSH 会话中的 `upe-tui` 查看请求、确认或输入密码。uped 也能按桌面和 SSH 会话状态调用外部 pinentry、审批程序或通知命令。
 
 ## 安装
 
@@ -57,7 +57,7 @@ upe away on --for 600
 upe away off
 ```
 
-`ID` 可用完整 UUID 或至少 4 位的唯一十六进制前缀。`upe answer` 从 stdin 读到 EOF 并去掉一个末尾 LF 或 CRLF。`upe ask` 成功时将密码及一行换行写到 stdout，确认或消息则只用退出状态报告结果。默认请求期限为 1800 秒，可通过 `upe ask --timeout SECONDS` 缩短，或以 `UPE_MAX_PENDING_SECS` 设置守护进程的上限。第一版的请求由所有已连接的 TUI 共享，先到的有效回复生效。`away` 和 SSH TUI 状态可查询，供后续路由规则使用。SSH 状态以会话环境、进程祖先和 cgroup 做尽力识别。
+`ID` 可用完整 UUID 或至少 4 位的唯一十六进制前缀。`upe answer` 从 stdin 读到 EOF 并去掉一个末尾 LF 或 CRLF。`upe ask` 成功时将密码及一行换行写到 stdout，确认或消息则只用退出状态报告结果。请求期限取 `upe ask --timeout SECONDS`（或来源协议提供的期限）和守护进程上限的最小值。上限默认 1800 秒，可在 `[daemon]` 设置，也可用 `UPE_MAX_PENDING_SECS` 或 `uped --max-pending-secs` 覆盖。先到的有效答复生效。SSH 状态以会话环境、进程祖先和 cgroup 做尽力识别。
 
 ## 接入
 
@@ -72,4 +72,56 @@ export GIT_ASKPASS="$HOME/.local/bin/upe-askpass"
 
 `ssh-add -c` 的确认由 ssh-agent 发起。askpass 的密码须为单行，最长 1022 字节。运行 ssh-agent 的环境也需要有上述 SSH askpass 设置。
 
-当前前端以 Unix 套接字凭据校验 UID。同 UID 且能访问套接字的进程可以提交和回答请求。请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道。M2 起的 serve、图形会话状态及 cgroup 准入，以及后续的 polkit 和 systemd-ask-password 接入，仍按原项目计划推进。
+## 路由与 serve
+
+配置文件位于 `$XDG_CONFIG_HOME/upe/config.toml`，默认是 `~/.config/upe/config.toml`。uped 启动时读取配置，修改后用 `systemctl --user restart uped.service` 重新加载。
+
+```toml
+[daemon]
+max_pending_secs = 1800
+
+[frontend]
+allow_cgroups = ["session-*.scope", "app-*.scope"]
+deny_cgroups = ["*agent*"]
+
+[serve.gui]
+mode = "pinentry"
+command = ["/usr/bin/pinentry-qt"]
+when = "session.active && !session.locked"
+
+[serve.notice]
+mode = "notify"
+command = ["sh", "-c", 'notify-send "upe · $UPE_SOURCE" "$UPE_ORIGIN_EXE ($UPE_ORIGIN_UNIT)"']
+
+[[route]]
+match = { state = "tui.remote" }
+to = ["tui"]
+
+[[route]]
+match = { state = "session.active && !session.locked && !away" }
+to = ["serve:gui", "tui"]
+
+[[route]]
+match = { source = "polkit", polkit_action = "org.freedesktop.systemd1.manage-units" }
+to = ["tui", "serve:notice"]
+
+[[route]]
+match = {}
+to = ["tui", "serve:notice"]
+```
+
+路由从上到下取第一条命中规则。可按 `source`、`kind`、`unit`、`polkit_action` 和 `state` 筛选，前四项按完整值匹配。布尔表达式支持 `!`、`&&`、`||`、括号和 `tui.attached`、`tui.remote`、`session.active`、`session.locked`、`idle`、`away`。有多条条件时须同时满足。目标可以并行运行，`deny` 立即拒绝，`when` 为假的 serve 会被跳过。没有命中路由时，请求保留到改路由、手动处理或过期。
+
+未配置 `[[route]]` 时，请求都可在 TUI 处理。有远程 TUI 时优先用 TUI，否则会按桌面状态同时分发到符合 `when` 的 serve。活跃、未锁定且未设 away 时使用 `pinentry` 和 `exec`，其他状态使用 `notify`。uped 每秒从 logind 刷新图形会话的 Active、LockedHint 和 IdleHint，优先使用当前用户的 `XDG_SESSION_ID`，也可自动发现当前用户的活跃图形会话。logind 不可用时回到非活跃桌面状态。会话、away 或 TUI 连接状态变化时，待处理请求会重新路由。TUI 只显示当前收到的请求，具备前端访问权限的 CLI 可用 `upe list`、`upe answer` 和 `upe deny` 手动处理待处理请求。
+
+- `pinentry` 经 Assuan 向外部程序发送提示，支持密码、确认和消息。请使用实际的 pinentry 程序，例如 pinentry-qt。
+- `exec` 从 stdin 接收一行请求 JSON，退出码 0 表示批准，其他退出码表示拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动或协议失败时，其余渠道仍可处理请求。
+- `notify` 启动通知程序，请求保留待答，同一 serve 对同一请求最多启动一次。通知应包含来源程序和 unit，远程审批凭据应由具备签名校验的 `exec` 处理。
+
+serve 使用 uped 的环境，可用各自的 `env` 表补充变量，如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。每次启动都会导出 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT` 和 `UPE_POLKIT_ACTION`。请求结束或目标移出路由时，uped 向命令的进程组发送 SIGTERM，并在 250 毫秒后清理仍在该组内的进程。
+
+## 前端准入
+
+套接字使用内核凭据校验 UID。配置 `allow_cgroups` 后，前端还须匹配至少一项，且 `deny_cgroups` 优先于允许列表。以 `/` 开头的 glob 匹配完整的 cgroup 路径，其他 glob 匹配任一层组件。匹配来自内核报告的连接进程 cgroup，适用于 TUI、`list`、`state`、`answer`、`deny` 和 `away`。同 UID 进程可能把自己移入已允许的 scope。让 agent 在看不到 `$XDG_RUNTIME_DIR/upe/` 的沙箱内运行，可阻止它直接访问前端。
+
+请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道。`[daemon].audit_log` 为后续审计功能保留。

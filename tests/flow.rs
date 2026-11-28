@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -13,10 +13,21 @@ struct Daemon {
 impl Daemon {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let child = Self::command_at(dir.path().into())
-            .args(["uped", "--max-pending-secs", "4"])
-            .spawn()
-            .unwrap();
+        Self::with_config(dir, None)
+    }
+
+    fn with_config(dir: tempfile::TempDir, config: Option<&str>) -> Self {
+        if let Some(config) = config {
+            let path = dir.path().join("config/upe");
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("config.toml"), config).unwrap();
+        }
+        let mut command = Self::command_at(dir.path().into());
+        command.arg("uped").env_remove("UPE_MAX_PENDING_SECS");
+        if config.is_none() {
+            command.args(["--max-pending-secs", "4"]);
+        }
+        let child = command.spawn().unwrap();
         let daemon = Self { dir, child };
         let until = Instant::now() + Duration::from_secs(3);
         while !daemon.run(&["state"]).status.success() {
@@ -28,7 +39,9 @@ impl Daemon {
 
     fn command_at(dir: PathBuf) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_upe"));
-        command.env("XDG_RUNTIME_DIR", dir);
+        command
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_RUNTIME_DIR", dir);
         command
     }
 
@@ -279,4 +292,331 @@ fn an_answer_fails_when_the_requester_cannot_receive_it() {
     assert_eq!(history["id"], id);
     assert_eq!(history["status"], "cancelled");
     assert!(history["channel"].is_null());
+}
+
+fn read_reply(stream: &mut BufReader<std::os::unix::net::UnixStream>) -> Value {
+    let mut line = String::new();
+    stream.read_line(&mut line).unwrap();
+    serde_json::from_str::<Value>(&line).unwrap()["body"].clone()
+}
+
+fn frontend(daemon: &Daemon, body: Value) -> BufReader<std::os::unix::net::UnixStream> {
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(daemon.dir.path().join("upe/frontend.sock"))
+            .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    writeln!(stream, "{}", serde_json::json!({"version":1, "body":body})).unwrap();
+    BufReader::new(stream)
+}
+
+#[test]
+fn first_matching_route_controls_tui_visibility_and_resolution() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[[route]]
+match = { kind = "confirm", state = "!away && (tui.attached || !idle)" }
+to = []
+
+[[route]]
+match = {}
+to = ["tui"]
+"#,
+        ),
+    );
+    let requester = daemon.ask(&["ask", "--kind", "confirm", "routed confirm"]);
+    let request = daemon.request("routed confirm");
+    let id = request["id"].as_str().unwrap();
+    let mut subscription = frontend(&daemon, serde_json::json!({"subscribe":{}}));
+    let snapshot = read_reply(&mut subscription);
+    assert_eq!(
+        snapshot["snapshot"]["snapshot"]["pending"],
+        serde_json::json!([])
+    );
+    let rejected = read_reply(&mut frontend(
+        &daemon,
+        serde_json::json!({"tui_answer":{"id":id,"secret":null}}),
+    ));
+    assert!(rejected.get("error").is_some());
+    assert!(daemon.run(&["away", "on"]).status.success());
+    let snapshot = read_reply(&mut subscription);
+    assert_eq!(snapshot["snapshot"]["snapshot"]["pending"][0]["id"], id);
+    assert!(daemon.run(&["answer", id, "--yes"]).status.success());
+    assert!(requester.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn exec_receives_request_metadata_without_retaining_the_returned_secret() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[serve.example]
+mode = "exec"
+command = ["sh", "-c", 'if [ "$UPE_PROMPT" = "exec-deny" ]; then exit 17; fi; IFS= read -r payload; case "$payload" in *exec-request*) ;; *) exit 20;; esac; test "$UPE_KIND|$UPE_SOURCE|$UPE_PROMPT|$UPE_DESC|$EXTRA" = "secret|cli|exec-request|example description|enabled" || exit 21; test -n "$UPE_ID" && test -n "$UPE_ORIGIN_EXE" || exit 22; printf "exec-result\r\n"']
+env = { EXTRA = "enabled" }
+when = "!away"
+
+[[route]]
+match = { source = "cli" }
+to = ["serve:example"]
+"#,
+        ),
+    );
+    let output = daemon.run(&[
+        "ask",
+        "--description",
+        "example description",
+        "exec-request",
+    ]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"exec-result\n");
+    let output = daemon.run(&["state", "--json"]);
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["history"][0]["channel"], "serve");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("exec-result"));
+    let denied = daemon.run(&["ask", "--kind", "confirm", "exec-deny"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("denied"));
+}
+
+#[test]
+fn notify_starts_once_and_does_not_resolve_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("notify");
+    let config = format!(
+        r#"
+[serve.test]
+mode = "notify"
+command = ["sh", "-c", 'printf "%s\n" "$UPE_PROMPT" >> "$1"', "sh", "{}"]
+[[route]]
+match = {{ state = "tui.attached || away" }}
+to = ["tui"]
+[[route]]
+to = ["serve:test"]
+"#,
+        events.display()
+    );
+    let daemon = Daemon::with_config(dir, Some(&config));
+    let requester = daemon.ask(&["ask", "--kind", "message", "notify request"]);
+    let request = daemon.request("notify request");
+    let until = Instant::now() + Duration::from_secs(2);
+    while std::fs::read_to_string(&events)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        assert!(Instant::now() < until, "notification did not run");
+        thread::sleep(Duration::from_millis(15));
+    }
+    let mut subscriber = frontend(&daemon, serde_json::json!({"subscribe":{}}));
+    assert_eq!(
+        read_reply(&mut subscriber)["snapshot"]["snapshot"]["pending"][0]["id"],
+        request["id"]
+    );
+    assert!(daemon.run(&["away", "on"]).status.success());
+    drop(subscriber);
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let output = daemon.run(&["state", "--json"]);
+        let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if state["tui"]["attached"] == false {
+            break;
+        }
+        assert!(Instant::now() < until, "frontend remained attached");
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(daemon.run(&["away", "off"]).status.success());
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(std::fs::read_to_string(events).unwrap(), "notify request\n");
+    assert!(
+        daemon
+            .run(&["answer", request["id"].as_str().unwrap(), "--yes"])
+            .status
+            .success()
+    );
+    assert!(requester.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn pinentry_serve_decodes_assuan_data_and_preserves_metadata() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[serve.dialog]
+mode = "pinentry"
+command = ["sh", "-c", '''
+printf 'OK mock ready\n'
+while IFS= read -r line; do
+    case "$line" in
+        "SETDESC first%0Asecond%"*) desc=ok; printf 'OK\n';;
+        "SETPROMPT pin") prompt=ok; printf 'OK\n';;
+        GETPIN) [ "$desc$prompt" = okok ] || exit 1; printf 'D sample%%25%%0Abytes\nOK\n';;
+        CONFIRM) printf 'ERR 83886194 Not confirmed\n';;
+        MESSAGE) printf 'OK\n';;
+        BYE) printf 'OK\n'; exit;;
+        *) printf 'OK\n';;
+    esac
+done
+''']
+[[route]]
+to = ["serve:dialog"]
+"#,
+        ),
+    );
+    let output = daemon.run(&["ask", "--description", "first\nsecond%", "pin"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"sample%\nbytes\n");
+
+    let output = daemon.run(&["ask", "--kind", "confirm", "decline"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("denied"));
+
+    let output = daemon.run(&["ask", "--kind", "message", "dismiss"]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn frontend_policy_denies_matching_cgroup_even_when_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config/upe");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(
+        path.join("config.toml"),
+        "[frontend]\nallow_cgroups = [\"/**\"]\ndeny_cgroups = [\"/**\"]\n",
+    )
+    .unwrap();
+    let child = Daemon::command_at(dir.path().into())
+        .args(["uped"])
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while !dir.path().join("upe/frontend.sock").exists() {
+        assert!(
+            Instant::now() < until,
+            "daemon did not create frontend socket"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let daemon = Daemon { dir, child };
+    let result = daemon.run(&["state", "--json"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cgroup"));
+    let allowed = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some("[frontend]\nallow_cgroups = [\"/**\"]\n"),
+    );
+    assert!(allowed.run(&["state"]).status.success());
+}
+
+#[test]
+fn removing_or_resolving_a_route_kills_its_serve_process_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("child-pid");
+    let config = format!(
+        r#"
+[serve.test]
+mode = "exec"
+command = ["sh", "-c", '''
+trap 'exit 1' TERM
+sh -c 'trap "" TERM; echo "$$" > "$1"; exec sleep 60' sh "$1" &
+wait
+''', "sh", "{}"]
+when = "!away"
+[[route]]
+to = ["serve:test", "tui"]
+"#,
+        marker.display()
+    );
+    let daemon = Daemon::with_config(dir, Some(&config));
+    for remove_route in [true, false] {
+        let requester = daemon.ask(&["ask", "--kind", "confirm", "process cleanup"]);
+        let request = daemon.request("process cleanup");
+        let id = request["id"].as_str().unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Ok(marker) = std::fs::read_to_string(&marker)
+                && let Ok(pid) = marker.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < until, "serve did not start");
+            thread::sleep(Duration::from_millis(15));
+        };
+        if remove_route {
+            assert!(daemon.run(&["away", "on"]).status.success());
+        } else {
+            assert!(daemon.run(&["answer", id, "--yes"]).status.success());
+        }
+        let proc_stat = format!("/proc/{pid}/stat");
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::read_to_string(&proc_stat).map_or(true, |stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with('Z'))
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "serve descendant survived cancellation"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        if remove_route {
+            assert!(daemon.run(&["answer", id, "--yes"]).status.success());
+            assert!(daemon.run(&["away", "off"]).status.success());
+        }
+        assert!(requester.wait_with_output().unwrap().status.success());
+        std::fs::remove_file(&marker).unwrap();
+    }
+}
+
+#[test]
+fn configured_request_limit_and_deny_route_apply_at_daemon_entry_point() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[daemon]
+max_pending_secs = 10
+
+[[route]]
+match = { kind = "confirm" }
+to = ["deny"]
+"#,
+        ),
+    );
+    let denied = daemon.run(&["ask", "--kind", "confirm", "deny policy"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("denied"));
+    let output = daemon.run(&["state", "--json"]);
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["history"][0]["channel"], "route");
+
+    let requester = daemon.ask(&[
+        "ask",
+        "--kind",
+        "message",
+        "--timeout",
+        "20",
+        "request limit",
+    ]);
+    let request = daemon.request("request limit");
+    assert_eq!(
+        request["deadline_ms"].as_u64().unwrap() - request["created_ms"].as_u64().unwrap(),
+        10_000
+    );
+    assert!(
+        daemon
+            .run(&["deny", request["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!requester.wait_with_output().unwrap().status.success());
 }

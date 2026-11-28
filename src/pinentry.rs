@@ -6,7 +6,7 @@ use std::io::{BufRead, Read};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-const MAX_LINE: usize = 1000;
+pub const MAX_LINE: usize = 1000;
 const OK: &[u8] = b"OK\n";
 const CANCELLED: &[u8] = b"ERR 83886179 Operation cancelled <Pinentry>\n";
 const NOT_CONFIRMED: &[u8] = b"ERR 83886194 Not confirmed <Pinentry>\n";
@@ -283,18 +283,40 @@ pub async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     Ok(())
 }
 
-fn unescape(arg: &str) -> String {
-    fn hex(byte: u8) -> Option<u8> {
-        (byte as char).to_digit(16).map(|n| n as u8)
-    }
+pub fn escaped_byte(input: &[u8]) -> Option<(u8, &[u8])> {
+    let [b'%', hi, lo, tail @ ..] = input else {
+        return None;
+    };
+    let hi = (*hi as char).to_digit(16)? as u8;
+    let lo = (*lo as char).to_digit(16)? as u8;
+    Some((hi * 16 + lo, tail))
+}
 
+pub fn escape(byte: u8) -> Option<&'static [u8]> {
+    match byte {
+        b'%' => Some(b"%25"),
+        b'\r' => Some(b"%0D"),
+        b'\n' => Some(b"%0A"),
+        _ => None,
+    }
+}
+
+pub fn push_escaped(output: &mut Vec<u8>, input: &[u8]) {
+    for &byte in input {
+        if let Some(escaped) = escape(byte) {
+            output.extend_from_slice(escaped);
+        } else {
+            output.push(byte);
+        }
+    }
+}
+
+fn unescape(arg: &str) -> String {
     let mut input = arg.as_bytes();
     let mut output = Vec::with_capacity(input.len());
     while let Some((&first, rest)) = input.split_first() {
-        if let [b'%', hi, lo, tail @ ..] = input
-            && let (Some(hi), Some(lo)) = (hex(*hi), hex(*lo))
-        {
-            output.push(hi * 16 + lo);
+        if let Some((decoded, tail)) = escaped_byte(input) {
+            output.push(decoded);
             input = tail;
         } else {
             output.push(first);
@@ -311,14 +333,7 @@ fn write_data(bytes: &[u8]) -> Result<()> {
     let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE));
     for chunk in bytes.chunks(300) {
         line.extend_from_slice(b"D ");
-        for &byte in chunk {
-            match byte {
-                b'%' => line.extend_from_slice(b"%25"),
-                b'\r' => line.extend_from_slice(b"%0D"),
-                b'\n' => line.extend_from_slice(b"%0A"),
-                _ => line.push(byte),
-            }
-        }
+        push_escaped(&mut line, chunk);
         line.push(b'\n');
         client::stdout_bytes(&line)?;
         line.zeroize();

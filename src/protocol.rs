@@ -32,6 +32,26 @@ pub enum Source {
     Askpass,
 }
 
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Pinentry => "pinentry",
+            Self::Askpass => "askpass",
+        }
+    }
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::Confirm => "confirm",
+            Self::Message => "message",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
@@ -47,6 +67,8 @@ pub enum Status {
 pub enum Channel {
     Cli,
     Tui,
+    Serve,
+    Route,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -56,6 +78,8 @@ pub struct ContextHint {
     pub display: Option<String>,
     pub wayland_display: Option<String>,
     pub keyinfo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polkit_action: Option<String>,
 }
 
 impl ContextHint {
@@ -66,6 +90,7 @@ impl ContextHint {
             display: std::env::var("DISPLAY").ok(),
             wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
             keyinfo: None,
+            polkit_action: None,
         }
     }
 }
@@ -108,6 +133,7 @@ impl Submission {
             context.display.as_ref(),
             context.wayland_display.as_ref(),
             context.keyinfo.as_ref(),
+            context.polkit_action.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -169,6 +195,15 @@ pub struct Snapshot {
     pub tui: TuiState,
     pub away: bool,
     pub away_until_ms: Option<u64>,
+    #[serde(default)]
+    pub session: SessionState,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub active: bool,
+    pub locked: bool,
+    pub idle: bool,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
