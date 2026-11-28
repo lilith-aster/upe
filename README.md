@@ -1,6 +1,6 @@
 # upe
 
-upe 将 GnuPG pinentry 和 SSH、sudo、Git 的 askpass 提示交给用户级 `uped`。可以在本机终端或 SSH 会话中的 `upe-tui` 查看请求、确认或输入密码。uped 也能按桌面和 SSH 会话状态调用外部 pinentry、审批程序或通知命令。
+upe 将 GnuPG pinentry、SSH、sudo、Git 的 askpass 以及 systemd 密码提示交给用户级 `uped`。可以在本机终端或 SSH 会话中的 `upe-tui` 查看请求、确认或输入密码。uped 也能按桌面和 SSH 会话状态调用外部 pinentry、审批程序或通知命令。
 
 ## 安装
 
@@ -24,7 +24,7 @@ RPM 将命令安装在 `/usr/bin`。接入 GnuPG、SSH、sudo 或 Git 时，使�
 ```sh
 cargo build --release --locked
 install -Dm755 target/release/upe ~/.local/bin/upe
-for applet in uped upe-tui upe-pinentry upe-askpass; do
+for applet in uped upe-tui upe-pinentry upe-askpass upe-ask-password-agent; do
     ln -s upe ~/.local/bin/"$applet"
 done
 install -Dm644 systemd/uped.socket ~/.config/systemd/user/uped.socket
@@ -71,6 +71,30 @@ export GIT_ASKPASS="$HOME/.local/bin/upe-askpass"
 ```
 
 `ssh-add -c` 的确认由 ssh-agent 发起。askpass 的密码须为单行，最长 1022 字节。运行 ssh-agent 的环境也需要有上述 SSH askpass 设置。
+
+### systemd 密码代理
+
+systemd 257 起支持用户级密码请求。RPM 已安装用户单元。从源码安装时，先将用户单元复制到用户配置目录。
+
+```sh
+install -Dm644 systemd/upe-ask-password-agent.service ~/.config/systemd/user/upe-ask-password-agent.service
+systemctl --user daemon-reload
+systemctl --user enable --now upe-ask-password-agent.service
+systemd-ask-password --user --no-tty --timeout=30 '输入测试字符串'
+```
+
+`upe-ask-password-agent` 监视 `$XDG_RUNTIME_DIR/systemd/ask-password/`，将请求作为 `ask-password` 交给 uped。答复或拒绝后，代理通过请求方的 Unix 数据报套接字返回结果。请求撤回、请求进程退出或单调时钟期限耗尽时，代理撤销待处理请求。UPE 始终把回复当作密码处理，TUI 对标记 `Silent` 的请求隐藏输入长度。
+
+系统请求由独立的 `upe-sysagent.service` 处理。使用 RPM 安装后，以管理员身份为需要系统密码转发的机器显式启用它，并让座席用户事先启用其 `uped.socket`。
+
+```sh
+sudo systemctl enable --now upe-sysagent.service
+sudo systemd-ask-password --system --no-tty --timeout=30 '输入系统测试字符串'
+```
+
+系统代理只接受 `/run/systemd/ask-password/` 内 root 控制的请求文件和回复套接字。它为 logind 的 `seat0` 活动本地非 root 会话启动已降权的子进程，再用该用户的 UID 连接 `/run/user/<UID>/upe/request.sock`。回复仍由系统代理发出，发送前会复核同一会话仍处于活动状态。暂无符合条件的会话时，请求可由原生代理处理。系统提示可能由有权限的服务触发，批准前请核对请求者和提示，测试时使用临时字符串。
+
+从源码安装系统代理时，将 `upe` 和 `upe-sysagent` 安装在系统受保护的目录中。仓库的系统单元默认使用 `/usr/bin/upe-sysagent`，可按实际安装路径修改单元。将单元放到 `/etc/systemd/system/` 后执行 `sudo systemctl daemon-reload`，再显式启用。
 
 ## 路由与 serve
 

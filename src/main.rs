@@ -1,3 +1,4 @@
+mod ask_password;
 mod askpass;
 mod cli;
 mod client;
@@ -9,6 +10,7 @@ mod pinentry;
 mod protocol;
 mod runtime;
 mod serve;
+mod sysagent;
 mod tui;
 
 use anyhow::Result;
@@ -22,6 +24,9 @@ enum Applet {
     Tui,
     Pinentry,
     Askpass,
+    AskPassword,
+    Sysagent,
+    SysagentWorker,
 }
 
 impl Applet {
@@ -31,6 +36,9 @@ impl Applet {
             "upe-tui" | "tui" => Some(Self::Tui),
             "upe-pinentry" | "pinentry" => Some(Self::Pinentry),
             "upe-askpass" | "askpass" => Some(Self::Askpass),
+            "upe-ask-password-agent" | "ask-password-agent" => Some(Self::AskPassword),
+            "upe-sysagent" | "sysagent" => Some(Self::Sysagent),
+            "sysagent-worker" => Some(Self::SysagentWorker),
             _ => None,
         }
     }
@@ -68,6 +76,9 @@ async fn run() -> Result<()> {
             daemon::run(args.max_pending_secs).await
         }
         Some(Applet::Askpass) => askpass::run(args).await,
+        Some(Applet::AskPassword) => ask_password::run(args, false).await,
+        Some(Applet::Sysagent) => ask_password::run(args, true).await,
+        Some(Applet::SysagentWorker) => sysagent::worker(args).await,
         Some(Applet::Pinentry) => pinentry::run(args).await,
         Some(Applet::Tui) => {
             tui::Args::parse_from(std::iter::once(OsString::from("upe-tui")).chain(args));

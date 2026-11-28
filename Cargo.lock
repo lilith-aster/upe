@@ -1354,6 +1354,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "glob",
+ "libc",
  "listenfd",
  "ratatui",
  "rustix",

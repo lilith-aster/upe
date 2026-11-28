@@ -1,0 +1,14 @@
+[Unit]
+Description=Forward systemd password requests to the active seat user's UPE
+Wants=systemd-logind.service
+After=systemd-logind.service
+
+[Service]
+ExecStart=/usr/bin/upe-sysagent
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
