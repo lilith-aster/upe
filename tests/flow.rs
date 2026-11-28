@@ -620,3 +620,97 @@ to = ["deny"]
     );
     assert!(!requester.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn pinentry_confirmation_and_message_display_the_full_request_body() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[serve.dialog]
+mode = "pinentry"
+command = ["sh", "-c", '''
+printf 'OK fixture ready\n'
+while IFS= read -r line; do
+    case "$line" in
+        "SETDESC "*) displayed="${line#SETDESC }";;
+        CONFIRM)
+            [ "$displayed" = "Approve the operation" ] || exit 1;;
+        MESSAGE)
+            case "$UPE_PROMPT" in
+                "Read the notice") [ "$displayed" = "Read the notice" ] || exit 1;;
+                "Review the details") [ "$displayed" = "Review the details%0A%0AThe service will restart." ] || exit 1;;
+                *) exit 1;;
+            esac;;
+        BYE) printf 'OK\n'; exit;;
+    esac
+    printf 'OK\n'
+done
+''']
+[[route]]
+to = ["serve:dialog"]
+"#,
+        ),
+    );
+
+    for (kind, prompt, description) in [
+        ("confirm", "Approve the operation", ""),
+        ("message", "Read the notice", ""),
+        ("message", "Review the details", "The service will restart."),
+    ] {
+        let output = daemon.run(&[
+            "ask",
+            "--timeout",
+            "1",
+            "--kind",
+            kind,
+            "--description",
+            description,
+            prompt,
+        ]);
+        assert!(
+            output.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn pinentry_does_not_present_a_prompt_whose_escaped_suffix_does_not_fit() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[serve.dialog]
+mode = "pinentry"
+command = ["sh", "-c", '''
+printf 'OK fixture ready\n'
+while IFS= read -r line; do
+    case "$line" in
+        GETPIN) printf 'D incorrect-truncated-answer\nOK\n';;
+        BYE) printf 'OK\n'; exit;;
+        *) printf 'OK\n';;
+    esac
+done
+''']
+[[route]]
+to = ["serve:dialog", "tui"]
+"#,
+        ),
+    );
+    let prompt = format!("{} confirm the production service", "%".repeat(350));
+    let requester = daemon.ask(&["ask", "--timeout", "2", &prompt]);
+    let request = daemon.request(&prompt);
+    assert_eq!(request["prompt"], prompt);
+    let mut tui = frontend(&daemon, serde_json::json!({"subscribe":{}}));
+    let snapshot = read_reply(&mut tui);
+    assert_eq!(
+        snapshot["snapshot"]["snapshot"]["pending"][0]["prompt"],
+        prompt
+    );
+    let output = requester.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expired"));
+}

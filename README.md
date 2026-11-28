@@ -114,7 +114,7 @@ to = ["tui", "serve:notice"]
 
 未配置 `[[route]]` 时，请求都可在 TUI 处理。有远程 TUI 时优先用 TUI，否则会按桌面状态同时分发到符合 `when` 的 serve。活跃、未锁定且未设 away 时使用 `pinentry` 和 `exec`，其他状态使用 `notify`。uped 每秒从 logind 刷新图形会话的 Active、LockedHint 和 IdleHint，优先使用当前用户的 `XDG_SESSION_ID`，也可自动发现当前用户的活跃图形会话。logind 不可用时回到非活跃桌面状态。会话、away 或 TUI 连接状态变化时，待处理请求会重新路由。TUI 只显示当前收到的请求，具备前端访问权限的 CLI 可用 `upe list`、`upe answer` 和 `upe deny` 手动处理待处理请求。
 
-- `pinentry` 经 Assuan 向外部程序发送提示，支持密码、确认和消息。请使用实际的 pinentry 程序，例如 pinentry-qt。
+- `pinentry` 经 Assuan 向外部程序发送提示，支持密码、确认和消息。请使用实际的 pinentry 程序，例如 pinentry-qt。若提示字段转义后超出 Assuan 单行长度，pinentry 渠道会跳过该请求，完整提示仍可在其他渠道或 CLI 查看。
 - `exec` 从 stdin 接收一行请求 JSON，退出码 0 表示批准，其他退出码表示拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动或协议失败时，其余渠道仍可处理请求。
 - `notify` 启动通知程序，请求保留待答，同一 serve 对同一请求最多启动一次。通知应包含来源程序和 unit，远程审批凭据应由具备签名校验的 `exec` 处理。
 

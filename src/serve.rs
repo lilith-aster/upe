@@ -6,6 +6,7 @@ use rustix::io::Errno;
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
 };
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -273,10 +274,26 @@ impl Assuan {
             "pinentry refused startup"
         );
         let submission = &request.submission;
+        // Confirmation and message dialogs can render only SETDESC as the body.
+        let description = if submission.kind == Kind::Secret || submission.prompt.is_empty() {
+            Cow::Borrowed(submission.description.as_str())
+        } else if submission.description.is_empty() || submission.prompt == submission.description {
+            Cow::Borrowed(submission.prompt.as_str())
+        } else {
+            Cow::Owned(format!(
+                "{}\n\n{}",
+                submission.prompt, submission.description
+            ))
+        };
+        let prompt = if submission.kind == Kind::Secret {
+            submission.prompt.as_str()
+        } else {
+            ""
+        };
         for (command, value) in [
             ("SETTITLE", submission.title.as_str()),
-            ("SETDESC", submission.description.as_str()),
-            ("SETPROMPT", submission.prompt.as_str()),
+            ("SETDESC", description.as_ref()),
+            ("SETPROMPT", prompt),
             ("SETERROR", submission.error.as_str()),
         ] {
             if !value.is_empty() {
@@ -304,21 +321,19 @@ impl Assuan {
     }
 
     async fn set_metadata(&mut self, command: &str, value: &str) -> Result<()> {
-        let mut line = Vec::with_capacity(MAX_LINE);
+        let escaped_len: usize = value
+            .bytes()
+            .map(|byte| escape(byte).map_or(1, <[u8]>::len))
+            .sum();
+        let line_len = command.len() + 1 + escaped_len + 1;
+        ensure!(
+            line_len <= MAX_LINE,
+            "pinentry metadata exceeds maximum line size"
+        );
+        let mut line = Vec::with_capacity(line_len);
         line.extend_from_slice(command.as_bytes());
         line.push(b' ');
-        for ch in value.chars() {
-            let mut encoded = [0; 4];
-            let bytes = ch.encode_utf8(&mut encoded).as_bytes();
-            let width = bytes
-                .iter()
-                .map(|&byte| escape(byte).map_or(1, |value| value.len()))
-                .sum::<usize>();
-            if line.len() + width + 1 > MAX_LINE {
-                break;
-            }
-            push_escaped(&mut line, bytes);
-        }
+        push_escaped(&mut line, value.as_bytes());
         line.push(b'\n');
         self.output.write_all(&line).await?;
         ensure!(
