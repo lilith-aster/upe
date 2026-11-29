@@ -1,6 +1,6 @@
 # upe
 
-upe 将 GnuPG pinentry、SSH、sudo、Git 的 askpass、polkit 以及 systemd 密码提示交给用户级 `uped`。可以在本机终端或 SSH 会话中的 `upe-tui` 查看请求、确认或输入密码。uped 也能按桌面和 SSH 会话状态调用外部 pinentry、审批程序或通知命令。
+upe 将 GnuPG pinentry、SSH、sudo、Git 的 askpass、polkit 以及 systemd 密码提示交给用户级 `uped`。可以在本机终端或 SSH 会话中的 `upe-tui` 查看请求、确认或输入密码。uped 将每个请求广播给所有在线前端，并同时启动配置中的外部 pinentry 或审批程序。
 
 ## 安装
 
@@ -45,7 +45,7 @@ upe ask --kind confirm '允许这个测试请求？'
 upe ask '输入测试字符串'
 ```
 
-TUI 以方向键选择请求，`Enter` 确认或打开掩码输入框，`n` 或 `d` 拒绝，`h` 查看最近 100 条结果，`q` 退出。提示到达时会发出 BEL。详情可用 Page Up 和 Page Down 滚动。消息可以按 Enter 确认已读。
+用方向键选择请求。密码请求按 `Enter` 打开掩码输入框，确认请求和消息按 `Enter` 或 `y` 确认。按 `n` 或 `d` 拒绝，`h` 查看最近 100 条结果，`q` 退出。提示到达时会发出 BEL。详情可用 Page Up 和 Page Down 滚动。底栏显示其他在线前端的数量。
 
 ```sh
 upe list
@@ -54,11 +54,9 @@ upe answer ID --yes
 printf '%s\n' '测试字符串' | upe answer ID
 upe deny ID
 upe state --json
-upe away on --for 600
-upe away off
 ```
 
-`ID` 可用完整 UUID 或至少 4 位的唯一十六进制前缀。`upe answer` 从 stdin 读到 EOF 并去掉一个末尾 LF 或 CRLF。`upe ask` 成功时将密码及一行换行写到 stdout，确认或消息则只用退出状态报告结果。请求期限取 `upe ask --timeout SECONDS`（或来源协议提供的期限）和守护进程上限的最小值。上限默认 1800 秒，可在 `[daemon]` 设置，也可用 `UPE_MAX_PENDING_SECS` 或 `uped --max-pending-secs` 覆盖。先到的有效答复生效。SSH 状态以会话环境、进程祖先和 cgroup 做尽力识别。
+`ID` 可用完整 UUID 或至少 4 位的唯一十六进制前缀。`upe answer` 从 stdin 读到 EOF 并去掉一个末尾 LF 或 CRLF。`upe ask` 成功时将密码及一行换行写到 stdout，确认或消息则只用退出状态报告结果。请求期限取 `upe ask --timeout SECONDS`（或来源协议提供的期限）和守护进程上限的最小值。上限默认 1800 秒，可在 `[daemon]` 设置，也可用 `UPE_MAX_PENDING_SECS` 或 `uped --max-pending-secs` 覆盖。先到的有效答复或明确拒绝生效。`upe state --json` 的 `online_frontends` 字段记录当前有效的订阅连接数。
 
 ## 接入
 
@@ -113,9 +111,9 @@ sudo systemd-ask-password --system --no-tty --timeout=30 '输入系统测试字�
 
 从源码安装系统代理时，将 `upe` 和 `upe-sysagent` 安装在系统受保护的目录中。仓库的系统单元默认使用 `/usr/bin/upe-sysagent`，可按实际安装路径修改单元。将单元放到 `/etc/systemd/system/` 后执行 `sudo systemctl daemon-reload`，再显式启用。
 
-## 路由与 serve
+## 广播、serve 和通知脚本
 
-配置文件位于 `$XDG_CONFIG_HOME/upe/config.toml`，默认是 `~/.config/upe/config.toml`。uped 启动时读取配置，修改后用 `systemctl --user restart uped.service` 重新加载。
+配置文件位于 `XDG_CONFIG_HOME/upe/config.toml`，默认是 `~/.config/upe/config.toml`。uped 启动时读取配置，修改后用 `systemctl --user restart uped.service` 重新加载。
 
 ```toml
 [daemon]
@@ -128,41 +126,25 @@ deny_cgroups = ["*agent*"]
 [serve.gui]
 mode = "pinentry"
 command = ["/usr/bin/pinentry-qt"]
-when = "session.active && !session.locked"
 
-[serve.notice]
-mode = "notify"
-command = ["sh", "-c", 'notify-send "upe · $UPE_SOURCE" "$UPE_ORIGIN_EXE ($UPE_ORIGIN_UNIT)"']
-
-[[route]]
-match = { state = "tui.remote" }
-to = ["tui"]
-
-[[route]]
-match = { state = "session.active && !session.locked && !away" }
-to = ["serve:gui", "tui"]
-
-[[route]]
-match = { source = "polkit", polkit_action = "org.freedesktop.systemd1.manage-units" }
-to = ["tui", "serve:notice"]
-
-[[route]]
-match = {}
-to = ["tui", "serve:notice"]
+[hook]
+on_request = ["sh", "-c", 'notify-send "upe · $UPE_SOURCE" "$UPE_ORIGIN_EXE ($UPE_ORIGIN_UNIT)"']
+timeout_secs = 5
 ```
 
-路由从上到下取第一条命中规则。可按 `source`、`kind`、`unit`、`polkit_action` 和 `state` 筛选，前四项按完整值匹配。布尔表达式支持 `!`、`&&`、`||`、括号和 `tui.attached`、`tui.remote`、`session.active`、`session.locked`、`idle`、`away`。有多条条件时须同时满足。目标可以并行运行，`deny` 立即拒绝，`when` 为假的 serve 会被跳过。没有命中路由时，请求保留到改路由、手动处理或过期。
+每个新请求都会发给所有在线前端，并启动所有已配置的 serve 各一次。稍后连接的前端会立即收到全部待处理请求。任一渠道给出有效答复或明确拒绝后，其他前端会移除请求，uped 会向相应的 serve 进程组发送 SIGTERM，并在 250 毫秒后用 SIGKILL 清理仍在组内的进程。请求到期、请求方断开或守护进程退出时也会清理进程组。
 
-未配置 `[[route]]` 时，请求都可在 TUI 处理。有远程 TUI 时优先用 TUI，否则会按桌面状态同时分发到符合 `when` 的 serve。活跃、未锁定且未设 away 时使用 `pinentry` 和 `exec`，其他状态使用 `notify`。uped 每秒从 logind 刷新图形会话的 Active、LockedHint 和 IdleHint，优先使用当前用户的 `XDG_SESSION_ID`，也可自动发现当前用户的活跃图形会话。logind 不可用时回到非活跃桌面状态。会话、away 或 TUI 连接状态变化时，待处理请求会重新路由。TUI 只显示当前收到的请求，具备前端访问权限的 CLI 可用 `upe list`、`upe answer` 和 `upe deny` 手动处理待处理请求。
+- `pinentry` 经 Assuan 向外部 pinentry 程序发送密码、确认或消息提示。若字段转义后超出 Assuan 单行长度，完整提示仍可在其他渠道查看。
+- `exec` 从 stdin 接收一行请求 JSON。退出码 0 表示批准，其他退出码表示明确拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动失败或响应无效时，其余渠道仍可处理请求。
 
-- `pinentry` 经 Assuan 向外部程序发送提示，支持密码、确认和消息。请使用实际的 pinentry 程序，例如 pinentry-qt。若提示字段转义后超出 Assuan 单行长度，pinentry 渠道会跳过该请求，完整提示仍可在其他渠道或 CLI 查看。
-- `exec` 从 stdin 接收一行请求 JSON，退出码 0 表示批准，其他退出码表示拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动或协议失败时，其余渠道仍可处理请求。
-- `notify` 启动通知程序，请求保留待答，同一 serve 对同一请求最多启动一次。通知应包含来源程序和 unit，远程审批凭据应由具备签名校验的 `exec` 处理。
+serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。serve 和 hook 都会收到 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT` 和 `UPE_POLKIT_ACTION`。环境变量中的 NUL 会替换成 Unicode 替换字符。
 
-serve 使用 uped 的环境，可用各自的 `env` 表补充变量，如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。每次启动都会导出 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT` 和 `UPE_POLKIT_ACTION`。请求结束或目标移出路由时，uped 向命令的进程组发送 SIGTERM，并在 250 毫秒后清理仍在该组内的进程。
+`[hook].on_request` 为已分发的请求异步启动通知脚本，stdin、stdout 和 stderr 均接入 `/dev/null`。它独立于审批继续运行，退出状态仅用于记录失败，超时（默认 5 秒）或 uped 退出时清理进程组。最多同时运行 16 个 hook，超过时跳过新的 hook 并记日志。
+
+从旧配置迁移时，删除 `[[route]]` 和 serve 的 `when` 字段，将 `notify` serve 的命令移入 `[hook].on_request`。
 
 ## 前端准入
 
-套接字使用内核凭据校验 UID。配置 `allow_cgroups` 后，前端还须匹配至少一项，且 `deny_cgroups` 优先于允许列表。以 `/` 开头的 glob 匹配完整的 cgroup 路径，其他 glob 匹配任一层组件。匹配来自内核报告的连接进程 cgroup，适用于 TUI、`list`、`state`、`answer`、`deny` 和 `away`。同 UID 进程可能把自己移入已允许的 scope。让 agent 在看不到 `$XDG_RUNTIME_DIR/upe/` 的沙箱内运行，可阻止它直接访问前端。
+套接字使用内核凭据校验 UID。配置 `allow_cgroups` 后，前端还须匹配至少一项，且 `deny_cgroups` 优先于允许列表。以 `/` 开头的 glob 匹配完整的 cgroup 路径，其他 glob 匹配任一层组件。匹配来自内核报告的连接进程 cgroup，适用于 TUI、`list`、`state`、`answer` 和 `deny`。同 UID 进程可能把自己移入已允许的 scope。让 agent 在看不到 `$XDG_RUNTIME_DIR/upe/` 的沙箱内运行，可阻止它直接访问前端。
 
 请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道。`[daemon].audit_log` 为后续审计功能保留。

@@ -79,7 +79,6 @@ pub enum Channel {
     Cli,
     Tui,
     Serve,
-    Route,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -260,53 +259,20 @@ pub struct History {
 pub struct Snapshot {
     pub pending: Vec<Request>,
     pub history: Vec<History>,
-    pub tui: TuiState,
-    pub away: bool,
-    pub away_until_ms: Option<u64>,
     #[serde(default)]
-    pub session: SessionState,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionState {
-    pub active: bool,
-    pub locked: bool,
-    pub idle: bool,
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-pub struct TuiState {
-    pub attached: bool,
-    pub remote: bool,
-    pub count: usize,
-    pub remote_count: usize,
+    pub online_frontends: usize,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Frontend {
     Snapshot,
-    Subscribe {
-        ssh_connection: Option<String>,
-    },
-    Answer {
-        id: String,
-        secret: Option<Secret>,
-    },
-    Deny {
-        id: String,
-    },
-    TuiAnswer {
-        id: String,
-        secret: Option<Secret>,
-    },
-    TuiDeny {
-        id: String,
-    },
-    Away {
-        enabled: bool,
-        duration_secs: Option<u64>,
-    },
+    // Keep accepting the old object shape, including the ignored ssh_connection field.
+    Subscribe {},
+    Answer { id: String, secret: Option<Secret> },
+    Deny { id: String },
+    TuiAnswer { id: String, secret: Option<Secret> },
+    TuiDeny { id: String },
 }
 
 #[derive(Serialize, Deserialize)]

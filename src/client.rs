@@ -98,8 +98,7 @@ pub(crate) async fn snapshot_in(dir: &Path) -> Result<Arc<Snapshot>> {
 
 pub async fn subscribe() -> Result<FrameReader<UnixStream>> {
     let mut stream = connect(FRONTEND).await?;
-    let ssh_connection = std::env::var("SSH_CONNECTION").ok();
-    send(&mut stream, Frontend::Subscribe { ssh_connection }).await?;
+    send(&mut stream, Frontend::Subscribe {}).await?;
     Ok(FrameReader::new(stream))
 }
 

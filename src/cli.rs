@@ -1,10 +1,10 @@
 use crate::client;
 use crate::protocol::{Frontend, Kind, Source, Status, Submission, now_ms, printable};
 use anyhow::{Result, bail, ensure};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about = "Route and answer authentication prompts")]
+#[command(version, about = "Submit and answer authentication prompts")]
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -30,12 +30,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Set the away flag.
-    Away {
-        mode: Away,
-        #[arg(long = "for", value_name = "SECONDS")]
-        duration_secs: Option<u64>,
-    },
     /// Submit a prompt and wait for the answer.
     Ask(Ask),
 }
@@ -51,12 +45,6 @@ struct Ask {
     #[arg(long, default_value = "")]
     description: String,
     prompt: String,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Away {
-    On,
-    Off,
 }
 
 #[derive(Parser)]
@@ -91,24 +79,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string(&snapshot)?);
             } else {
                 println!("pending {}", snapshot.pending.len());
-                println!("session.active {}", snapshot.session.active);
-                println!("session.locked {}", snapshot.session.locked);
-                println!("idle {}", snapshot.session.idle);
-                println!("away {}", if snapshot.away { "on" } else { "off" });
-                if let Some(until) = snapshot.away_until_ms {
-                    println!(
-                        "away remaining {}s",
-                        until.saturating_sub(now_ms()).div_ceil(1000)
-                    );
-                }
-                println!(
-                    "tui.attached {} ({})",
-                    snapshot.tui.attached, snapshot.tui.count
-                );
-                println!(
-                    "tui.remote {} ({})",
-                    snapshot.tui.remote, snapshot.tui.remote_count
-                );
+                println!("online frontends {}", snapshot.online_frontends);
             }
         }
         Command::Answer { id, yes } => {
@@ -120,16 +91,6 @@ pub async fn run(cli: Cli) -> Result<()> {
             client::change(Frontend::Answer { id, secret }).await?;
         }
         Command::Deny { id } => client::change(Frontend::Deny { id }).await?,
-        Command::Away {
-            mode,
-            duration_secs,
-        } => {
-            client::change(Frontend::Away {
-                enabled: matches!(mode, Away::On),
-                duration_secs,
-            })
-            .await?;
-        }
         Command::Ask(args) => {
             let mut request = Submission::new(args.kind, Source::Cli, args.prompt);
             request.title = args.title;

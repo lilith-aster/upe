@@ -132,10 +132,6 @@ impl App {
                 self.detail_scroll = 0;
                 None
             }
-            KeyCode::Char('a') => Some(Frontend::Away {
-                enabled: !self.snapshot.away,
-                duration_secs: None,
-            }),
             KeyCode::Up | KeyCode::Char('k') if !self.history => {
                 self.select(index.unwrap_or(0).saturating_sub(1));
                 self.detail_scroll = 0;
@@ -250,26 +246,10 @@ impl App {
         let [header, main, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
-            Constraint::Length(3),
+            Constraint::Length(4),
         ])
         .areas(area);
-        frame.render_widget(
-            Line::from(format!(
-                " upe  |  away {}  |  {} TUI ({} remote)  |  desktop {}",
-                if self.snapshot.away { "on" } else { "off" },
-                self.snapshot.tui.count,
-                self.snapshot.tui.remote_count,
-                if self.snapshot.session.locked {
-                    "locked"
-                } else if self.snapshot.session.active {
-                    "active"
-                } else {
-                    "inactive"
-                },
-            ))
-            .bold(),
-            header,
-        );
+        frame.render_widget(Line::from(" upe").bold(), header);
 
         if self.history {
             self.draw_history(frame, main);
@@ -280,16 +260,18 @@ impl App {
         let guide = match self.input {
             Some(SecretInput::Editing { .. }) => " Enter send · Esc discard · Ctrl+U clear",
             Some(SecretInput::Resolved) => " Enter/Esc dismiss",
-            None if self.history => " PgUp/PgDn scroll · h pending · a away · q quit",
+            None if self.history => " PgUp/PgDn scroll · h pending · q quit",
             None => {
-                " ↑/↓ select · Enter act · y/n approve/deny · d deny\n PgUp/PgDn details · h history · a away · q quit"
+                " ↑/↓ select · Enter act · y/n approve/deny · d deny\n PgUp/PgDn details · h history · q quit"
             }
         };
-        let footer_text = if self.notice.is_empty() {
-            guide.to_owned()
-        } else {
-            format!("{guide}\n {}", self.notice)
-        };
+        let online = self.snapshot.online_frontends.saturating_sub(1);
+        let label = if online == 1 { "frontend" } else { "frontends" };
+        let mut footer_text = format!(" {online} other {label} online\n{guide}");
+        if !self.notice.is_empty() {
+            footer_text.push_str("\n ");
+            footer_text.push_str(&self.notice);
+        }
         frame.render_widget(Paragraph::new(footer_text), footer);
 
         if let Some(SecretInput::Editing { id, bytes }) = &self.input {
@@ -597,6 +579,15 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn online_count_excludes_the_current_tui() {
+        let mut app = App::new(Arc::new(Snapshot {
+            online_frontends: 3,
+            ..Snapshot::default()
+        }));
+        assert!(render_text(&mut app).contains("2 other frontends online"));
     }
 
     #[tokio::test]

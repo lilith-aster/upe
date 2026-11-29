@@ -4,7 +4,6 @@ mod cli;
 mod client;
 mod config;
 mod daemon;
-mod logind;
 mod origin;
 mod pinentry;
 mod polkit;

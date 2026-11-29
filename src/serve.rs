@@ -1,4 +1,4 @@
-use crate::config::{Mode, Serve};
+use crate::config::{Hook, Mode, Serve};
 use crate::pinentry::{MAX_LINE, escape, escaped_byte, push_escaped};
 use crate::protocol::{Kind, MAX_SECRET, Request, Secret};
 use anyhow::{Context, Result, bail, ensure};
@@ -7,14 +7,13 @@ use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
 };
 use std::borrow::Cow;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::oneshot;
-use uuid::Uuid;
+use tokio::sync::watch;
 use zeroize::{Zeroize, Zeroizing};
 
 const TERMINATION_GRACE: Duration = Duration::from_millis(250);
@@ -24,39 +23,104 @@ pub enum Decision {
     Deny,
 }
 
-pub enum Event {
-    NotificationStarted,
-    Decision(Decision),
-}
-
 pub struct Job {
-    pub request: Request,
-    pub name: String,
-    pub token: Uuid,
-    pub serve: Arc<Serve>,
-    pub cancelled: oneshot::Receiver<()>,
+    request: Arc<Request>,
+    mode: Mode,
+    group: Group,
+    cancelled: watch::Receiver<()>,
 }
 
 impl Job {
-    pub async fn run(mut self, event: impl Fn(Event)) {
-        if self.cancelled.try_recv() != Err(oneshot::error::TryRecvError::Empty) {
-            return;
-        }
-        let Ok(mut group) = Group::spawn(&self.serve, &self.request) else {
-            return;
-        };
-        if self.serve.mode == Mode::Notify {
-            event(Event::NotificationStarted);
-        }
-        let outcome = tokio::select! {
+    pub fn start(
+        serve: &Serve,
+        request: Arc<Request>,
+        cancelled: watch::Receiver<()>,
+    ) -> Result<Self> {
+        let mut command = Command::new(&serve.command[0]);
+        command.args(&serve.command[1..]).envs(&serve.env);
+        set_request_env(&mut command, &request);
+        command.stdin(Stdio::piped()).stdout(
+            if serve.mode == Mode::Pinentry || request.submission.kind == Kind::Secret {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            },
+        );
+        Ok(Self {
+            request,
+            mode: serve.mode,
+            group: Group::spawn(command)?,
+            cancelled,
+        })
+    }
+
+    pub async fn run(mut self, decide: impl FnOnce(Decision)) {
+        let decision = tokio::select! {
             biased;
-            _ = &mut self.cancelled => None,
-            result = interact(&mut group, self.serve.mode, &self.request) => result.ok().flatten(),
+            _ = self.cancelled.changed() => None,
+            result = interact(&mut self.group, self.mode, &self.request) => result.ok(),
         };
-        if let Some(outcome) = outcome {
-            event(Event::Decision(outcome));
+        if let Some(decision) = decision {
+            decide(decision);
         }
-        group.cleanup().await;
+        self.group.cleanup().await;
+    }
+}
+
+pub async fn run_hook(hook: &Hook, request: &Request, mut shutdown: watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    let mut command = Command::new(&hook.on_request[0]);
+    command
+        .args(&hook.on_request[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    set_request_env(&mut command, request);
+    let Ok(mut group) = Group::spawn(command) else {
+        log_hook("could not start");
+        return;
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|ending| *ending) => {},
+        result = tokio::time::timeout(Duration::from_secs(hook.timeout_secs), group.exit_code()) => {
+            match result {
+                Ok(Ok(Some(0))) => {}
+                Ok(_) => log_hook("failed"),
+                Err(_) => log_hook("timed out"),
+            }
+        }
+    }
+    group.cleanup().await;
+}
+
+pub fn log_hook(message: &str) {
+    let _ = writeln!(std::io::stderr(), "upe: request hook {message}");
+}
+
+fn set_request_env(command: &mut Command, request: &Request) {
+    let submission = &request.submission;
+    command
+        .env("UPE_ID", request.id.to_string())
+        .env("UPE_KIND", submission.kind.as_str())
+        .env("UPE_SOURCE", submission.source.as_str());
+    for (name, value) in [
+        ("UPE_PROMPT", Some(submission.prompt.as_str())),
+        ("UPE_DESC", Some(submission.description.as_str())),
+        ("UPE_ORIGIN_EXE", request.origin.exe.as_deref()),
+        ("UPE_ORIGIN_UNIT", request.origin.unit.as_deref()),
+        (
+            "UPE_POLKIT_ACTION",
+            submission.context.polkit_action.as_deref(),
+        ),
+    ] {
+        let value = value.unwrap_or("");
+        if value.contains('\0') {
+            command.env(name, value.replace('\0', "\u{fffd}"));
+        } else {
+            command.env(name, value);
+        }
     }
 }
 
@@ -66,51 +130,16 @@ struct Group {
 }
 
 impl Group {
-    fn spawn(serve: &Serve, request: &Request) -> Result<Self> {
-        let submission = &request.submission;
-        let mut command = Command::new(&serve.command[0]);
+    fn spawn(mut command: Command) -> Result<Self> {
         command
-            .args(&serve.command[1..])
-            .envs(&serve.env)
-            .env("UPE_ID", request.id.to_string())
-            .env("UPE_KIND", submission.kind.as_str())
-            .env("UPE_SOURCE", submission.source.as_str())
-            .env("UPE_PROMPT", &submission.prompt)
-            .env("UPE_DESC", &submission.description)
-            .env(
-                "UPE_ORIGIN_EXE",
-                request.origin.exe.as_deref().unwrap_or(""),
-            )
-            .env(
-                "UPE_ORIGIN_UNIT",
-                request.origin.unit.as_deref().unwrap_or(""),
-            )
-            .env(
-                "UPE_POLKIT_ACTION",
-                submission.context.polkit_action.as_deref().unwrap_or(""),
-            )
             .stderr(Stdio::null())
-            .stdin(if serve.mode == Mode::Notify {
-                Stdio::null()
-            } else {
-                Stdio::piped()
-            })
-            .stdout(
-                if serve.mode == Mode::Pinentry
-                    || (serve.mode == Mode::Exec && submission.kind == Kind::Secret)
-                {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                },
-            )
             .process_group(0)
             .kill_on_drop(true);
         let child = command.spawn()?;
         let leader = child
             .id()
             .and_then(|id| Pid::from_raw(id as i32))
-            .context("serve has no PID")?;
+            .context("command has no PID")?;
         Ok(Self {
             child,
             leader: Some(leader),
@@ -118,7 +147,7 @@ impl Group {
     }
 
     async fn exit_code(&self) -> Result<Option<i32>> {
-        let leader = self.leader.context("serve has no process group")?;
+        let leader = self.leader.context("command has no process group")?;
         // Observe an exit without reaping the leader until after group cleanup.
         // Its PID remains reserved even when it exits before its descendants.
         let pidfd = pidfd_open(leader, PidfdFlags::empty()).ok().and_then(|fd| {
@@ -164,13 +193,9 @@ impl Drop for Group {
     }
 }
 
-async fn interact(group: &mut Group, mode: Mode, request: &Request) -> Result<Option<Decision>> {
-    let decision = match mode {
-        Mode::Notify => {
-            group.exit_code().await?;
-            return Ok(None);
-        }
-        Mode::Exec => exec(group, request).await?,
+async fn interact(group: &mut Group, mode: Mode, request: &Request) -> Result<Decision> {
+    match mode {
+        Mode::Exec => exec(group, request).await,
         Mode::Pinentry => {
             let output = group.child.stdin.take().context("pinentry stdin missing")?;
             let input = group
@@ -178,10 +203,9 @@ async fn interact(group: &mut Group, mode: Mode, request: &Request) -> Result<Op
                 .stdout
                 .take()
                 .context("pinentry stdout missing")?;
-            Assuan::new(input, output).ask(request).await?
+            Assuan::new(input, output).ask(request).await
         }
-    };
-    Ok(Some(decision))
+    }
 }
 
 async fn exec(group: &mut Group, request: &Request) -> Result<Decision> {

@@ -1,41 +1,33 @@
-use crate::config::{Config, RouteState};
-use crate::logind;
+use crate::config::Config;
 use crate::origin;
 use crate::protocol::{
     COMMAND_FRAME, Channel, Frontend, History, IO_TIMEOUT, Kind, MAX_SYSTEMD_PASSWORD_SECRET,
-    MAX_TIMEOUT_SECS, Reply, Request, Secret, SessionState, Snapshot, Source, Status, Submission,
-    TuiState, now_ms, send,
+    Reply, Request, Secret, Snapshot, Source, Status, Submission, now_ms, send,
 };
 use crate::runtime::{Listeners, peer_pid};
-use crate::serve::{self, Decision, Event};
+use crate::serve::{self, Decision};
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 const MAX_PENDING: usize = 32;
 const MAX_HISTORY: usize = 100;
+const MAX_HOOKS: usize = 16;
 // OpenSSH reads at most 1023 bytes from askpass, including the trailing LF.
 const MAX_ASKPASS_SECRET: usize = 1022;
 
 struct Pending {
-    request: Request,
+    request: Arc<Request>,
     deadline: Instant,
     response: oneshot::Sender<Outcome>,
-    tui: bool,
-    notified: BTreeSet<String>,
-    serves: BTreeMap<String, RunningServe>,
-}
-
-struct RunningServe {
-    token: Uuid,
-    _cancel: oneshot::Sender<()>,
+    cancel_serves: watch::Sender<()>,
 }
 
 struct Outcome {
@@ -54,36 +46,27 @@ struct Answer {
 struct State {
     pending: BTreeMap<Uuid, Pending>,
     history: VecDeque<History>,
-    tui: TuiState,
-    away: bool,
-    away_until: Option<(Instant, u64)>,
-    session: SessionState,
+    online_frontends: usize,
     shutting_down: bool,
+    jobs: JoinSet<()>,
 }
 
 struct Daemon {
     config: Config,
     state: Mutex<State>,
     snapshots: watch::Sender<Arc<Snapshot>>,
-    tui_snapshots: watch::Sender<Arc<Snapshot>>,
-    jobs: mpsc::UnboundedSender<serve::Job>,
+    hook_slots: Arc<Semaphore>,
+    hook_shutdown: watch::Sender<bool>,
 }
 
 impl Daemon {
-    fn new(config: Config, session: SessionState, jobs: mpsc::UnboundedSender<serve::Job>) -> Self {
-        let snapshot = Arc::new(Snapshot {
-            session,
-            ..Snapshot::default()
-        });
+    fn new(config: Config) -> Self {
         Self {
             config,
-            state: Mutex::new(State {
-                session,
-                ..State::default()
-            }),
-            snapshots: watch::channel(snapshot.clone()).0,
-            tui_snapshots: watch::channel(snapshot).0,
-            jobs,
+            state: Mutex::new(State::default()),
+            snapshots: watch::channel(Arc::new(Snapshot::default())).0,
+            hook_slots: Arc::new(Semaphore::new(MAX_HOOKS)),
+            hook_shutdown: watch::channel(false).0,
         }
     }
 
@@ -92,101 +75,29 @@ impl Daemon {
     }
 
     fn publish(&self, state: &State) {
-        let snapshot = |tui_only: bool| {
-            let mut pending: Vec<_> = state
-                .pending
-                .values()
-                .filter(|item| !tui_only || item.tui)
-                .map(|item| item.request.clone())
-                .collect();
-            pending.sort_by_key(|item| item.created_ms);
-            Arc::new(Snapshot {
-                pending,
-                history: state.history.iter().cloned().collect(),
-                tui: state.tui,
-                away: state.away,
-                away_until_ms: state.away_until.map(|(_, wall_time)| wall_time),
-                session: state.session,
-            })
-        };
-        self.snapshots.send_replace(snapshot(false));
-        self.tui_snapshots.send_replace(snapshot(true));
+        let mut pending: Vec<_> = state
+            .pending
+            .values()
+            .map(|item| item.request.as_ref().clone())
+            .collect();
+        pending.sort_by_key(|item| item.created_ms);
+        self.snapshots.send_replace(Arc::new(Snapshot {
+            pending,
+            history: state.history.iter().cloned().collect(),
+            online_frontends: state.online_frontends,
+        }));
     }
 
-    fn reroute(&self, state: &mut State) {
-        let context = RouteState {
-            tui: state.tui,
-            session: state.session,
-            away: state.away,
-        };
-        let mut done = Vec::new();
-        for (id, pending) in &mut state.pending {
-            if pending.deadline <= Instant::now() {
-                done.push((*id, Status::Expired, None));
-                continue;
-            }
-            let targets = self.config.targets(&pending.request, context);
-            if targets.deny {
-                done.push((
-                    *id,
-                    Status::Denied,
-                    Some(Answer {
-                        channel: Channel::Route,
-                        secret: None,
-                        delivered: None,
-                    }),
-                ));
-                continue;
-            }
-            pending.tui = targets.tui;
-            pending
-                .serves
-                .retain(|name, _| targets.serve.contains(name));
-            for name in targets.serve {
-                if pending.serves.contains_key(&name) || pending.notified.contains(&name) {
-                    continue;
-                }
-                let serve = self.config.serve[&name].clone();
-                let (cancel, cancelled) = oneshot::channel();
-                let token = Uuid::new_v4();
-                let job = serve::Job {
-                    request: pending.request.clone(),
-                    name: name.clone(),
-                    token,
-                    serve,
-                    cancelled,
-                };
-                if self.jobs.send(job).is_ok() {
-                    pending.serves.insert(
-                        name,
-                        RunningServe {
-                            token,
-                            _cancel: cancel,
-                        },
-                    );
-                }
-            }
-        }
-        for (id, status, answer) in done {
-            self.finish(state, id, status, answer);
-        }
-        self.publish(state);
-    }
-
-    fn session_changed(&self, session: SessionState) {
-        let mut state = self.state();
-        state.session = session;
-        self.reroute(&mut state);
-    }
-
-    fn shutdown(&self) {
+    fn shutdown(&self) -> JoinSet<()> {
         let mut state = self.state();
         state.shutting_down = true;
+        self.hook_shutdown.send_replace(true);
         state.pending.clear();
+        std::mem::take(&mut state.jobs)
     }
 
     fn enqueue(
-        &self,
+        self: &Arc<Self>,
         submission: Submission,
         pid: Option<i32>,
     ) -> Result<(Uuid, Instant, Option<u64>, oneshot::Receiver<Outcome>)> {
@@ -216,33 +127,77 @@ impl Daemon {
         let deadline = Instant::now() + duration;
         let created_ms = now_ms();
         let (response, receiver) = oneshot::channel();
-        let request = Request {
+        let request = Arc::new(Request {
             id,
             origin,
             submission,
             created_ms,
             deadline_ms: created_ms.saturating_add(duration.as_millis() as u64),
             state: Status::Pending,
-        };
+        });
+        let (cancel_serves, cancelled) = watch::channel(());
         state.pending.insert(
             id,
             Pending {
-                request,
+                request: request.clone(),
                 deadline,
                 response,
-                tui: false,
-                notified: BTreeSet::new(),
-                serves: BTreeMap::new(),
+                cancel_serves,
             },
         );
-        self.reroute(&mut state);
+        if deadline <= Instant::now() {
+            self.finish(&mut state, id, Status::Expired, None);
+        } else {
+            self.dispatch(&mut state, request, cancelled);
+            self.publish(&state);
+        }
         Ok((id, deadline, not_after, receiver))
+    }
+
+    fn dispatch(
+        self: &Arc<Self>,
+        state: &mut State,
+        request: Arc<Request>,
+        cancelled: watch::Receiver<()>,
+    ) {
+        while state.jobs.try_join_next().is_some() {}
+
+        for serve in self.config.serve.values() {
+            // Launch before publishing pending so a fast reply cannot prevent a serve's startup.
+            let Ok(job) = serve::Job::start(serve, request.clone(), cancelled.clone()) else {
+                continue;
+            };
+            let daemon = Arc::downgrade(self);
+            let id = request.id;
+            state.jobs.spawn(async move {
+                job.run(|decision| {
+                    if let Some(daemon) = daemon.upgrade() {
+                        daemon.handle_serve_decision(id, decision);
+                    }
+                })
+                .await;
+            });
+        }
+
+        if let Some(hook) = &self.config.hook {
+            let Ok(permit) = self.hook_slots.clone().try_acquire_owned() else {
+                serve::log_hook("skipped because all slots are busy");
+                return;
+            };
+            let hook = hook.clone();
+            let shutdown = self.hook_shutdown.subscribe();
+            state.jobs.spawn(async move {
+                let _permit = permit;
+                serve::run_hook(&hook, &request, shutdown).await;
+            });
+        }
     }
 
     fn finish(&self, state: &mut State, id: Uuid, status: Status, answer: Option<Answer>) {
         let Some(pending) = state.pending.remove(&id) else {
             return;
         };
+        drop(pending.cancel_serves);
         let (channel, secret, delivered) = answer.map_or((None, None, None), |answer| {
             (Some(answer.channel), answer.secret, answer.delivered)
         });
@@ -306,13 +261,12 @@ impl Daemon {
         );
         let mut state = self.state();
         let mut matches = state.pending.values().filter(|pending| {
-            (!matches!(channel, Channel::Tui) || pending.tui)
-                && pending
-                    .request
-                    .id
-                    .simple()
-                    .to_string()
-                    .starts_with(&normalized)
+            pending
+                .request
+                .id
+                .simple()
+                .to_string()
+                .starts_with(&normalized)
         });
         let pending = matches
             .next()
@@ -348,26 +302,15 @@ impl Daemon {
         Ok(receipt)
     }
 
-    fn handle_serve_event(&self, id: Uuid, name: &str, token: Uuid, event: Event) {
+    fn handle_serve_decision(&self, id: Uuid, decision: Decision) {
         let mut state = self.state();
-        let Some(pending) = state.pending.get_mut(&id) else {
+        let Some(pending) = state.pending.get(&id) else {
             return;
         };
-        if pending
-            .serves
-            .get(name)
-            .is_none_or(|serve| serve.token != token)
-        {
-            return;
-        }
         if pending.deadline <= Instant::now() {
             self.finish(&mut state, id, Status::Expired, None);
             return;
         }
-        let Event::Decision(decision) = event else {
-            pending.notified.insert(name.to_owned());
-            return;
-        };
         let (status, secret) = match decision {
             Decision::Deny => (Status::Denied, None),
             Decision::Answer(secret) => {
@@ -389,64 +332,23 @@ impl Daemon {
         );
     }
 
-    fn set_away(&self, enabled: bool, duration_secs: Option<u64>) -> Result<()> {
-        if let Some(seconds) = duration_secs {
-            ensure!(
-                enabled && (1..=MAX_TIMEOUT_SECS).contains(&seconds),
-                "invalid away duration"
-            );
-        }
+    fn attach(&self) -> Attachment<'_> {
         let mut state = self.state();
-        state.away = enabled;
-        state.away_until = duration_secs.map(|seconds| {
-            (
-                Instant::now() + Duration::from_secs(seconds),
-                now_ms() + seconds * 1000,
-            )
-        });
-        self.reroute(&mut state);
-        Ok(())
-    }
-
-    fn expire_away(&self) {
-        let mut state = self.state();
-        if state
-            .away_until
-            .is_some_and(|(deadline, _)| deadline <= Instant::now())
-        {
-            state.away = false;
-            state.away_until = None;
-            self.reroute(&mut state);
-        }
-    }
-
-    fn attach(&self, remote: bool) -> Attachment<'_> {
-        let mut state = self.state();
-        state.tui.count += 1;
-        state.tui.remote_count += usize::from(remote);
-        state.tui.attached = true;
-        state.tui.remote = state.tui.remote_count > 0;
-        self.reroute(&mut state);
-        Attachment {
-            daemon: self,
-            remote,
-        }
+        state.online_frontends += 1;
+        self.publish(&state);
+        Attachment { daemon: self }
     }
 }
 
 struct Attachment<'a> {
     daemon: &'a Daemon,
-    remote: bool,
 }
 
 impl Drop for Attachment<'_> {
     fn drop(&mut self) {
         let mut state = self.daemon.state();
-        state.tui.count -= 1;
-        state.tui.remote_count -= usize::from(self.remote);
-        state.tui.attached = state.tui.count > 0;
-        state.tui.remote = state.tui.remote_count > 0;
-        self.daemon.reroute(&mut state);
+        state.online_frontends -= 1;
+        self.daemon.publish(&state);
     }
 }
 
@@ -550,10 +452,9 @@ async fn handle_frontend(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<
         Frontend::Snapshot => Reply::Snapshot {
             snapshot: daemon.snapshots.borrow().clone(),
         },
-        Frontend::Subscribe { ssh_connection } => {
-            let remote = origin::is_remote(&origin, ssh_connection.as_deref());
-            let _attachment = daemon.attach(remote);
-            let mut updates = daemon.tui_snapshots.subscribe();
+        Frontend::Subscribe {} => {
+            let _attachment = daemon.attach();
+            let mut updates = daemon.snapshots.subscribe();
             loop {
                 let snapshot = updates.borrow_and_update().clone();
                 send(&mut writer, Reply::Snapshot { snapshot }).await?;
@@ -575,10 +476,6 @@ async fn handle_frontend(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<
         Frontend::TuiDeny { id } => {
             command_reply(daemon.resolve(&id, true, None, Channel::Tui).await)
         }
-        Frontend::Away {
-            enabled,
-            duration_secs,
-        } => command_reply(daemon.set_away(enabled, duration_secs)),
     };
     send(&mut writer, reply).await
 }
@@ -601,16 +498,9 @@ pub(crate) async fn run_in(dir: std::path::PathBuf, max_pending_secs: u64) -> Re
 async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut desktop = logind::Desktop::default();
-    let session = desktop.read().await;
-    let (session_updates, mut sessions) = watch::channel(session);
-    let desktop = tokio::spawn(desktop.monitor(session_updates));
-    let (dispatch, mut queued_jobs) = mpsc::unbounded_channel();
-    let daemon = Arc::new(Daemon::new(config, session, dispatch));
+    let daemon = Arc::new(Daemon::new(config));
     let requests = Arc::new(Semaphore::new(64));
     let frontends = Arc::new(Semaphore::new(64));
-    let mut jobs = JoinSet::new();
-    let mut timer = tokio::time::interval(Duration::from_millis(250));
 
     let result = loop {
         tokio::select! {
@@ -640,22 +530,11 @@ async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
                     });
                 }
             }
-            Some(job) = queued_jobs.recv() => {
-                let daemon = daemon.clone();
-                let (id, name, token) = (job.request.id, job.name.clone(), job.token);
-                jobs.spawn(async move {
-                    job.run(|event| daemon.handle_serve_event(id, &name, token, event)).await;
-                });
-            }
-            _ = jobs.join_next(), if !jobs.is_empty() => {}
-            Ok(()) = sessions.changed() => daemon.session_changed(*sessions.borrow_and_update()),
-            _ = timer.tick() => daemon.expire_away(),
             _ = term.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
         }
     };
-    daemon.shutdown();
-    desktop.abort();
+    let mut jobs = daemon.shutdown();
     drop(sockets);
     while jobs.join_next().await.is_some() {}
     result

@@ -1,6 +1,5 @@
 use crate::protocol::Origin;
 use std::fs;
-use std::path::Path;
 
 fn proc_text(pid: i32, name: &str) -> Option<String> {
     fs::read_to_string(format!("/proc/{pid}/{name}")).ok()
@@ -55,48 +54,4 @@ pub fn inspect(pid: Option<i32>) -> Origin {
         cgroup,
         parent_exe: pid.and_then(parent).and_then(exe),
     }
-}
-
-fn session_scope(path: &str) -> Option<&str> {
-    path.split('/')
-        .find(|part| part.starts_with("session-") && part.ends_with(".scope"))
-}
-
-pub fn is_remote(origin: &Origin, ssh_connection: Option<&str>) -> bool {
-    if ssh_connection.is_none_or(|connection| connection.split_whitespace().count() != 4) {
-        return false;
-    }
-    let (Some(mut pid), Some(group)) = (origin.pid, &origin.cgroup) else {
-        return false;
-    };
-    for _ in 0..32 {
-        let Some(next) = parent(pid) else { break };
-        pid = next;
-        let Some(name) = proc_text(pid, "comm") else {
-            continue;
-        };
-        if !matches!(
-            name.trim_end(),
-            "sshd" | "sshd-session" | "sshd-auth" | "dropbear"
-        ) {
-            continue;
-        }
-        // Prefer the executable when procfs permits reading it. Some sshd
-        // descendants are non-dumpable even for the session's UID.
-        if exe(pid).is_some_and(|path| {
-            Path::new(&path)
-                .file_name()
-                .is_none_or(|file| file != name.trim_end())
-        }) {
-            continue;
-        }
-        if let Some(ancestor) = cgroup(pid) {
-            let same_session =
-                session_scope(group).is_some_and(|scope| session_scope(&ancestor) == Some(scope));
-            if same_session || ancestor == *group {
-                return true;
-            }
-        }
-    }
-    false
 }
