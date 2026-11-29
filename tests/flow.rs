@@ -2231,3 +2231,70 @@ max_uses = 5
         (&Value::from("cancelled"), &Value::Null)
     );
 }
+
+#[test]
+fn default_hook_runs_under_cache_dumpable_and_skips_on_cache_hit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stderr = dir.path().join("uped-stderr");
+    let stderr_file = std::fs::File::create(&stderr).unwrap();
+    let config = r#"
+[[cache]]
+match = { source = "cli" }
+key = ["source", "prompt"]
+ttl_secs = 60
+max_uses = 5
+"#;
+    let mut daemon = Daemon::with_config_and_command(dir, Some(config), move |command| {
+        command.stderr(stderr_file);
+    });
+    let maps_err = std::fs::File::open(format!("/proc/{}/maps", daemon.child.id())).unwrap_err();
+    assert_eq!(maps_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let ttys = daemon.dir.path().join("upe/ttys");
+    std::fs::create_dir(&ttys).unwrap();
+    std::fs::set_permissions(&ttys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let miss_marker = ttys.join("999999999-1");
+    std::fs::write(&miss_marker, b"{}").unwrap();
+    std::fs::set_permissions(&miss_marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Cache miss must invoke default_hook (`upe signal-ttys`) cleanly under PR_SET_DUMPABLE=0.
+    let miss = daemon.ask(&["ask", "cross-task-secret"]);
+    let req = daemon.request("cross-task-secret");
+    wait_until(
+        "default_hook did not run or failed under PR_SET_DUMPABLE=0",
+        || !miss_marker.exists(),
+    );
+    assert!(
+        daemon
+            .answer(req["id"].as_str().unwrap(), b"cross-secret-value\n")
+            .status
+            .success()
+    );
+    let out = miss.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"cross-secret-value\n");
+
+    // Cache hit must NOT invoke default_hook.
+    let hit_marker = ttys.join("999999998-1");
+    std::fs::write(&hit_marker, b"{}").unwrap();
+    std::fs::set_permissions(&hit_marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let hit = daemon.run(&["ask", "cross-task-secret"]);
+    assert!(hit.status.success());
+    assert_eq!(hit.stdout, b"cross-secret-value\n");
+    let state: Value = serde_json::from_slice(&daemon.run(&["state", "--json"]).stdout).unwrap();
+    assert_eq!(state["history"][0]["channel"], "cache");
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        hit_marker.exists(),
+        "default_hook ran on a cache hit instead of skipping dispatch"
+    );
+
+    stop_daemon(&mut daemon);
+    assert!(
+        std::fs::read_to_string(&stderr).unwrap().is_empty(),
+        "unexpected stderr from uped: {}",
+        std::fs::read_to_string(&stderr).unwrap()
+    );
+}
