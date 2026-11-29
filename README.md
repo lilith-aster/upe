@@ -132,14 +132,14 @@ on_request = ["sh", "-c", 'notify-send "upe · $UPE_SOURCE" "$UPE_ORIGIN_EXE ($U
 timeout_secs = 5
 ```
 
-每个新请求都会发给所有在线前端，并启动所有已配置的 serve 各一次。稍后连接的前端会立即收到全部待处理请求。任一渠道给出有效答复或明确拒绝后，其他前端会移除请求，uped 会向相应的 serve 进程组发送 SIGTERM，并在 250 毫秒后用 SIGKILL 清理仍在组内的进程。请求到期、请求方断开或守护进程退出时也会清理进程组。
+每个新请求都会发给所有在线前端，并为每个已配置的 serve 登记一次启动。启动由独立线程执行，最多同时处理 4 次启动。稍后连接的前端会立即收到全部待处理请求。任一渠道给出有效答复或明确拒绝后，其他前端会移除请求，uped 会向相应的 serve 进程组发送 SIGTERM，并在 250 毫秒后用 SIGKILL 清理仍在组内的进程。请求到期、请求方断开或守护进程退出时也会清理进程组。
 
 - `pinentry` 经 Assuan 向外部 pinentry 程序发送密码、确认或消息提示。若字段转义后超出 Assuan 单行长度，完整提示仍可在其他渠道查看。
 - `exec` 从 stdin 接收一行请求 JSON。退出码 0 表示批准，其他退出码表示明确拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动失败或响应无效时，其余渠道仍可处理请求。
 
 serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。serve 和 hook 都会收到 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT` 和 `UPE_POLKIT_ACTION`。环境变量中的 NUL 会替换成 Unicode 替换字符。
 
-`[hook].on_request` 为已分发的请求异步启动通知脚本，stdin、stdout 和 stderr 均接入 `/dev/null`。它独立于审批继续运行，退出状态仅用于记录失败，超时（默认 5 秒）或 uped 退出时清理进程组。最多同时运行 16 个 hook，超过时跳过新的 hook 并记日志。
+`[hook].on_request` 为已分发的请求异步启动通知脚本，stdin、stdout 和 stderr 均接入 `/dev/null`。它独立于审批继续运行，退出状态仅用于记录失败。超时（默认 5 秒）包括排队和启动耗时，超时或 uped 退出时会清理进程组。最多同时处理 16 个 hook，超过时跳过新的 hook 并尝试记录日志。日志由长度为 32 的队列异步写入，队列满时丢弃新的日志消息。
 
 从旧配置迁移时，删除 `[[route]]` 和 serve 的 `when` 字段，将 `notify` serve 的命令移入 `[hook].on_request`。
 

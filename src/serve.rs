@@ -4,99 +4,205 @@ use crate::protocol::{Kind, MAX_SECRET, Request, Secret};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::io::Errno;
 use rustix::process::{
-    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open, waitid,
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, getppid, kill_process_group,
+    pidfd_open, set_parent_process_death_signal, waitid,
 };
 use std::borrow::Cow;
 use std::io::{ErrorKind, Write};
-use std::process::Stdio;
-use std::sync::Arc;
+use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::watch;
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
+use tokio::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
 const TERMINATION_GRACE: Duration = Duration::from_millis(250);
+const LAUNCH_WORKERS: usize = 4;
+const LAUNCH_QUEUE: usize = 32;
+const LOG_QUEUE: usize = 32;
 
 pub enum Decision {
     Answer(Option<Secret>),
     Deny,
 }
 
+struct Launch {
+    command: Command,
+    hook_slot: Option<Arc<OwnedSemaphorePermit>>,
+    response: oneshot::Sender<Result<Group>>,
+}
+
+#[derive(Clone)]
+pub struct Launcher(mpsc::Sender<Launch>);
+
+impl Launcher {
+    pub fn start() -> Result<Self> {
+        let (sender, receiver) = mpsc::channel::<Launch>(LAUNCH_QUEUE);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let runtime = Handle::current();
+        for _ in 0..LAUNCH_WORKERS {
+            let queue = receiver.clone();
+            let runtime = runtime.clone();
+            thread::Builder::new()
+                .name("upe-launch".to_owned())
+                .spawn(move || {
+                    loop {
+                        let job = queue
+                            .lock()
+                            .expect("launch queue lock poisoned")
+                            .blocking_recv();
+                        let Some(job) = job else { break };
+                        if job.response.is_closed() {
+                            continue;
+                        }
+                        let result = Group::spawn(job.command, job.hook_slot);
+                        if let Err(Ok(mut group)) = job.response.send(result) {
+                            // The requester, hook deadline, or daemon stopped during startup.
+                            // Finish cleanup even though the receiving task has returned.
+                            runtime.spawn(async move { group.cleanup().await });
+                        }
+                    }
+                })?;
+        }
+        Ok(Self(sender))
+    }
+
+    async fn spawn(
+        &self,
+        command: Command,
+        hook_slot: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> Result<Group> {
+        let (response, receiver) = oneshot::channel();
+        self.0
+            .send(Launch {
+                command,
+                hook_slot,
+                response,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("command launcher stopped"))?;
+        receiver.await.context("command launcher stopped")?
+    }
+}
+
+#[derive(Clone)]
+pub struct HookLog(std::sync::mpsc::SyncSender<&'static str>);
+
+impl HookLog {
+    pub fn start() -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(LOG_QUEUE);
+        let stderr = rustix::io::fcntl_dupfd_cloexec(std::io::stderr().as_fd(), 3)
+            .ok()
+            .map(std::fs::File::from);
+        thread::Builder::new()
+            .name("upe-hook-log".to_owned())
+            .spawn(move || {
+                if let Some(mut stderr) = stderr {
+                    for message in receiver {
+                        let _ = writeln!(stderr, "upe: request hook {message}");
+                    }
+                }
+            })?;
+        Ok(Self(sender))
+    }
+
+    pub fn write(&self, message: &'static str) {
+        // A slow or closed sink cannot stall requests or shutdown.
+        let _ = self.0.try_send(message);
+    }
+}
+
 pub struct Job {
-    request: Arc<Request>,
-    mode: Mode,
-    group: Group,
-    cancelled: watch::Receiver<()>,
+    pub request: Arc<Request>,
+    pub serve: Arc<Serve>,
+    pub cancelled: watch::Receiver<()>,
 }
 
 impl Job {
-    pub fn start(
-        serve: &Serve,
-        request: Arc<Request>,
-        cancelled: watch::Receiver<()>,
-    ) -> Result<Self> {
-        let mut command = Command::new(&serve.command[0]);
-        command.args(&serve.command[1..]).envs(&serve.env);
-        set_request_env(&mut command, &request);
+    pub async fn run(mut self, launcher: Launcher, decide: impl FnOnce(Decision)) {
+        let mode = self.serve.mode;
+        let mut command = Command::new(&self.serve.command[0]);
+        command.args(&self.serve.command[1..]).envs(&self.serve.env);
+        set_request_env(&mut command, &self.request);
         command.stdin(Stdio::piped()).stdout(
-            if serve.mode == Mode::Pinentry || request.submission.kind == Kind::Secret {
+            if mode == Mode::Pinentry || self.request.submission.kind == Kind::Secret {
                 Stdio::piped()
             } else {
                 Stdio::null()
             },
         );
-        Ok(Self {
-            request,
-            mode: serve.mode,
-            group: Group::spawn(command)?,
-            cancelled,
-        })
-    }
-
-    pub async fn run(mut self, decide: impl FnOnce(Decision)) {
+        let mut group = tokio::select! {
+            biased;
+            _ = self.cancelled.changed() => return,
+            result = launcher.spawn(command, None) => {
+                let Ok(group) = result else { return };
+                group
+            }
+        };
         let decision = tokio::select! {
             biased;
             _ = self.cancelled.changed() => None,
-            result = interact(&mut self.group, self.mode, &self.request) => result.ok(),
+            result = interact(&mut group, mode, &self.request) => result.ok(),
         };
         if let Some(decision) = decision {
             decide(decision);
         }
-        self.group.cleanup().await;
+        group.cleanup().await;
     }
 }
 
-pub async fn run_hook(hook: &Hook, request: &Request, mut shutdown: watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    let mut command = Command::new(&hook.on_request[0]);
-    command
-        .args(&hook.on_request[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    set_request_env(&mut command, request);
-    let Ok(mut group) = Group::spawn(command) else {
-        log_hook("could not start");
-        return;
-    };
-    tokio::select! {
-        biased;
-        _ = shutdown.wait_for(|ending| *ending) => {},
-        result = tokio::time::timeout(Duration::from_secs(hook.timeout_secs), group.exit_code()) => {
-            match result {
-                Ok(Ok(Some(0))) => {}
-                Ok(_) => log_hook("failed"),
-                Err(_) => log_hook("timed out"),
+pub struct HookJob {
+    pub hook: Arc<Hook>,
+    pub request: Arc<Request>,
+    pub dispatched: Instant,
+    pub shutdown: watch::Receiver<bool>,
+    pub slot: OwnedSemaphorePermit,
+}
+
+impl HookJob {
+    pub async fn run(mut self, launcher: Launcher, log: HookLog) {
+        let mut command = Command::new(&self.hook.on_request[0]);
+        command
+            .args(&self.hook.on_request[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        set_request_env(&mut command, &self.request);
+
+        let remaining =
+            Duration::from_secs(self.hook.timeout_secs).saturating_sub(self.dispatched.elapsed());
+        if remaining.is_zero() {
+            log.write("timed out");
+            return;
+        }
+
+        let mut group = None;
+        let run = async {
+            let Ok(child) = launcher.spawn(command, Some(Arc::new(self.slot))).await else {
+                return Some("could not start");
+            };
+            match group.insert(child).exit_code().await {
+                Ok(Some(0)) => None,
+                _ => Some("failed"),
             }
+        };
+        let problem = tokio::select! {
+            biased;
+            _ = self.shutdown.wait_for(|ending| *ending) => None,
+            result = tokio::time::timeout(remaining, run) => result.unwrap_or(Some("timed out")),
+        };
+        if let Some(problem) = problem {
+            log.write(problem);
+        }
+        if let Some(mut group) = group {
+            group.cleanup().await;
         }
     }
-    group.cleanup().await;
-}
-
-pub fn log_hook(message: &str) {
-    let _ = writeln!(std::io::stderr(), "upe: request hook {message}");
 }
 
 fn set_request_env(command: &mut Command, request: &Request) {
@@ -125,29 +231,54 @@ fn set_request_env(command: &mut Command, request: &Request) {
 }
 
 struct Group {
-    child: Child,
-    leader: Option<Pid>,
+    child: Option<Child>,
+    leader: Pid,
+    hook_slot: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl Group {
-    fn spawn(mut command: Command) -> Result<Self> {
-        command
-            .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true);
+    fn spawn(mut command: Command, hook_slot: Option<Arc<OwnedSemaphorePermit>>) -> Result<Self> {
+        command.stderr(Stdio::null()).process_group(0);
+        let parent = getpid();
+        // SAFETY: Both calls in the child make Linux syscalls and take no process locks.
+        unsafe {
+            command.pre_exec(move || {
+                set_parent_process_death_signal(Some(Signal::KILL))?;
+                if getppid() != Some(parent) {
+                    return Err(Errno::SRCH.into());
+                }
+                Ok(())
+            });
+        }
         let child = command.spawn()?;
-        let leader = child
-            .id()
-            .and_then(|id| Pid::from_raw(id as i32))
-            .context("command has no PID")?;
+        let leader = Pid::from_raw(child.id() as i32).context("command has no PID")?;
         Ok(Self {
-            child,
-            leader: Some(leader),
+            child: Some(child),
+            leader,
+            hook_slot,
         })
     }
 
+    fn stdin(&mut self) -> Result<ChildStdin> {
+        let input = self
+            .child
+            .as_mut()
+            .and_then(|child| child.stdin.take())
+            .context("command stdin missing")?;
+        Ok(ChildStdin::from_std(input)?)
+    }
+
+    fn stdout(&mut self) -> Result<Option<ChildStdout>> {
+        self.child
+            .as_mut()
+            .and_then(|child| child.stdout.take())
+            .map(ChildStdout::from_std)
+            .transpose()
+            .map_err(Into::into)
+    }
+
     async fn exit_code(&self) -> Result<Option<i32>> {
-        let leader = self.leader.context("command has no process group")?;
+        let leader = self.leader;
         // Observe an exit without reaping the leader until after group cleanup.
         // Its PID remains reserved even when it exits before its descendants.
         let pidfd = pidfd_open(leader, PidfdFlags::empty()).ok().and_then(|fd| {
@@ -174,21 +305,34 @@ impl Group {
     }
 
     async fn cleanup(&mut self) {
-        if let Some(leader) = self.leader {
-            if kill_process_group(leader, Signal::TERM) != Err(Errno::SRCH) {
-                tokio::time::sleep(TERMINATION_GRACE).await;
-                let _ = kill_process_group(leader, Signal::KILL);
-            }
-            self.leader = None;
+        if kill_process_group(self.leader, Signal::TERM) != Err(Errno::SRCH) {
+            tokio::time::sleep(TERMINATION_GRACE).await;
+            let _ = kill_process_group(self.leader, Signal::KILL);
         }
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.exit_code()).await;
+        self.reap();
+    }
+
+    fn reap(&mut self) {
+        if let Some(mut child) = self.child.take()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let slot = self.hook_slot.take();
+            let _ = thread::Builder::new()
+                .name("upe-reap".to_owned())
+                .spawn(move || {
+                    let _slot = slot;
+                    let _ = child.wait();
+                });
+        }
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(leader) = self.leader {
-            let _ = kill_process_group(leader, Signal::KILL);
+        if self.child.is_some() {
+            let _ = kill_process_group(self.leader, Signal::KILL);
+            self.reap();
         }
     }
 }
@@ -197,20 +341,16 @@ async fn interact(group: &mut Group, mode: Mode, request: &Request) -> Result<De
     match mode {
         Mode::Exec => exec(group, request).await,
         Mode::Pinentry => {
-            let output = group.child.stdin.take().context("pinentry stdin missing")?;
-            let input = group
-                .child
-                .stdout
-                .take()
-                .context("pinentry stdout missing")?;
+            let output = group.stdin()?;
+            let input = group.stdout()?.context("pinentry stdout missing")?;
             Assuan::new(input, output).ask(request).await
         }
     }
 }
 
 async fn exec(group: &mut Group, request: &Request) -> Result<Decision> {
-    let mut input = group.child.stdin.take().context("exec stdin missing")?;
-    let mut output = group.child.stdout.take();
+    let mut input = group.stdin()?;
+    let mut output = group.stdout()?;
     let mut payload = serde_json::to_vec(request)?;
     payload.push(b'\n');
     let write_payload = async move {
@@ -435,4 +575,62 @@ fn decode_data(mut input: &[u8], secret: &mut Vec<u8>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::process::test_kill_process;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn launch_does_not_block_the_reactor_and_cancellation_cleans_up_a_late_child() {
+        let launcher = Launcher::start().unwrap();
+        let (parent, child) = UnixStream::pair().unwrap();
+        child
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        // SAFETY: The closure only exchanges fixed bytes through an open socket.
+        unsafe {
+            command.pre_exec(move || {
+                let pid = getpid().as_raw_nonzero().get().to_ne_bytes();
+                if libc::write(child.as_raw_fd(), pid.as_ptr().cast(), pid.len())
+                    != pid.len() as isize
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut release = 0_u8;
+                if libc::read(child.as_raw_fd(), (&mut release as *mut u8).cast(), 1) != 1 {
+                    return Err(Errno::TIMEDOUT.into());
+                }
+                Ok(())
+            });
+        }
+        parent.set_nonblocking(true).unwrap();
+        let mut socket = tokio::net::UnixStream::from_std(parent).unwrap();
+        let worker = launcher.clone();
+        let task = tokio::spawn(async move { worker.spawn(command, None).await });
+        let mut bytes = [0; 4];
+        timeout(Duration::from_secs(3), socket.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = Pid::from_raw(i32::from_ne_bytes(bytes)).unwrap();
+        assert!(!task.is_finished(), "the reactor waited for startup");
+
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        socket.write_all(&[1]).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            while test_kill_process(pid) != Err(Errno::SRCH) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled launch left its child running");
+    }
 }

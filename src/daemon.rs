@@ -55,19 +55,23 @@ struct Daemon {
     config: Config,
     state: Mutex<State>,
     snapshots: watch::Sender<Arc<Snapshot>>,
+    launcher: serve::Launcher,
+    hook_log: serve::HookLog,
     hook_slots: Arc<Semaphore>,
     hook_shutdown: watch::Sender<bool>,
 }
 
 impl Daemon {
-    fn new(config: Config) -> Self {
-        Self {
+    fn new(config: Config) -> Result<Self> {
+        Ok(Self {
             config,
             state: Mutex::new(State::default()),
             snapshots: watch::channel(Arc::new(Snapshot::default())).0,
+            launcher: serve::Launcher::start()?,
+            hook_log: serve::HookLog::start()?,
             hook_slots: Arc::new(Semaphore::new(MAX_HOOKS)),
             hook_shutdown: watch::channel(false).0,
-        }
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -163,14 +167,16 @@ impl Daemon {
         while state.jobs.try_join_next().is_some() {}
 
         for serve in self.config.serve.values() {
-            // Launch before publishing pending so a fast reply cannot prevent a serve's startup.
-            let Ok(job) = serve::Job::start(serve, request.clone(), cancelled.clone()) else {
-                continue;
+            let job = serve::Job {
+                request: request.clone(),
+                serve: serve.clone(),
+                cancelled: cancelled.clone(),
             };
+            let launcher = self.launcher.clone();
             let daemon = Arc::downgrade(self);
             let id = request.id;
             state.jobs.spawn(async move {
-                job.run(|decision| {
+                job.run(launcher, |decision| {
                     if let Some(daemon) = daemon.upgrade() {
                         daemon.handle_serve_decision(id, decision);
                     }
@@ -180,16 +186,20 @@ impl Daemon {
         }
 
         if let Some(hook) = &self.config.hook {
-            let Ok(permit) = self.hook_slots.clone().try_acquire_owned() else {
-                serve::log_hook("skipped because all slots are busy");
+            let Ok(slot) = self.hook_slots.clone().try_acquire_owned() else {
+                self.hook_log.write("skipped because all slots are busy");
                 return;
             };
-            let hook = hook.clone();
-            let shutdown = self.hook_shutdown.subscribe();
-            state.jobs.spawn(async move {
-                let _permit = permit;
-                serve::run_hook(&hook, &request, shutdown).await;
-            });
+            let job = serve::HookJob {
+                hook: hook.clone(),
+                request,
+                dispatched: Instant::now(),
+                shutdown: self.hook_shutdown.subscribe(),
+                slot,
+            };
+            state
+                .jobs
+                .spawn(job.run(self.launcher.clone(), self.hook_log.clone()));
         }
     }
 
@@ -498,7 +508,7 @@ pub(crate) async fn run_in(dir: std::path::PathBuf, max_pending_secs: u64) -> Re
 async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let daemon = Arc::new(Daemon::new(config));
+    let daemon = Arc::new(Daemon::new(config)?);
     let requests = Arc::new(Semaphore::new(64));
     let frontends = Arc::new(Semaphore::new(64));
 

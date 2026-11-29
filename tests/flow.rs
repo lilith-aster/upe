@@ -851,6 +851,52 @@ wait
 }
 
 #[test]
+fn blocked_hook_logging_does_not_stop_frontend_commands_or_daemon_shutdown() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("failing-hook-pid");
+    let config = format!(
+        r#"
+[hook]
+on_request = ["sh", "-c", 'printf "%s\n" "$$" > "$1"; exit 8', "sh", "{}"]
+"#,
+        marker.display()
+    );
+
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let filler = [b'x'; 4096];
+    loop {
+        match writer.write(&filler) {
+            Ok(count) => assert!(count > 0),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+
+    let mut daemon = Daemon::with_config_and_command(dir, Some(&config), |command| {
+        command.stderr(Stdio::from(OwnedFd::from(writer)));
+    });
+    let requester = daemon.ask(&["ask", "--kind", "confirm", "hook logging"]);
+    let pid = read_pid(&marker);
+    wait_for_process_group_cleanup(pid);
+
+    let mut subscription = frontend(&daemon, serde_json::json!({"subscribe":{}}));
+    let snapshot = read_reply(&mut subscription);
+    let id = snapshot["snapshot"]["snapshot"]["pending"][0]["id"]
+        .as_str()
+        .unwrap();
+    assert!(daemon.run(&["answer", id, "--yes"]).status.success());
+    assert!(requester.wait_with_output().unwrap().status.success());
+
+    stop_daemon(&mut daemon);
+    drop(reader);
+}
+
+#[test]
 fn hook_overload_keeps_the_request_without_a_hook_answerable() {
     let dir = tempfile::tempdir().unwrap();
     let events = dir.path().join("hook-starts");

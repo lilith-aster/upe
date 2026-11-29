@@ -64,7 +64,7 @@ pub struct Config {
     pub max_pending_secs: u64,
     allow_cgroups: Option<Vec<Pattern>>,
     deny_cgroups: Vec<Pattern>,
-    pub serve: BTreeMap<String, Serve>,
+    pub serve: BTreeMap<String, Arc<Serve>>,
     pub hook: Option<Arc<Hook>>,
 }
 
@@ -131,7 +131,11 @@ impl Config {
                 .map(compile_patterns)
                 .transpose()?,
             deny_cgroups: compile_patterns(settings.frontend.deny_cgroups)?,
-            serve: settings.serve,
+            serve: settings
+                .serve
+                .into_iter()
+                .map(|(name, serve)| (name, Arc::new(serve)))
+                .collect(),
             hook: settings.hook.map(Arc::new),
         })
     }
