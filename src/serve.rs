@@ -2,20 +2,25 @@ use crate::config::{Hook, Mode, Serve};
 use crate::pinentry::{MAX_LINE, escape, escaped_byte, push_escaped};
 use crate::protocol::{Kind, MAX_SECRET, Request, Secret};
 use anyhow::{Context, Result, bail, ensure};
-use rustix::io::Errno;
+use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getpid, getppid, kill_process_group,
     pidfd_open, set_parent_process_death_signal, waitid,
 };
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, RawFd};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest, unix::AsyncFd};
+use tokio::net::UnixStream;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
@@ -26,6 +31,10 @@ const TERMINATION_GRACE: Duration = Duration::from_millis(250);
 const LAUNCH_WORKERS: usize = 4;
 const LAUNCH_QUEUE: usize = 32;
 const LOG_QUEUE: usize = 32;
+pub const LAUNCH_CHILD: &str = "upe-internal-launch";
+const STARTUP_FD: &str = "_UPE_INTERNAL_STARTUP_FD";
+const HELPER_READY: u8 = 1;
+const EXEC_FAILED: u8 = 2;
 
 pub enum Decision {
     Answer(Option<Secret>),
@@ -118,6 +127,117 @@ impl HookLog {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct ExecSpec {
+    argv: Vec<String>,
+    environment: Vec<(OsString, OsString)>,
+}
+
+struct Startup {
+    control: UnixStream,
+    spec: ExecSpec,
+}
+
+impl Startup {
+    fn prepare(
+        argv: &[String],
+        extra_env: &BTreeMap<String, String>,
+        request: &Request,
+    ) -> Result<(Command, Self)> {
+        let (parent, child) = StdUnixStream::pair()?;
+        parent.set_nonblocking(true)?;
+        let control = UnixStream::from_std(parent)?;
+        let mut helper = Command::new("/proc/self/exe");
+        helper
+            .env_clear()
+            .env(STARTUP_FD, child.as_raw_fd().to_string());
+        #[cfg(not(test))]
+        helper.arg0(LAUNCH_CHILD);
+        #[cfg(test)]
+        helper.args([
+            "--ignored",
+            "--exact",
+            "serve::tests::launch_helper_entry",
+            "--nocapture",
+        ]);
+        // SAFETY: The closure keeps the descriptor open and only changes its flags.
+        unsafe {
+            helper.pre_exec(move || {
+                fcntl_setfd(&child, FdFlags::empty())?;
+                Ok(())
+            });
+        }
+
+        let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        environment.extend(
+            extra_env
+                .iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
+        set_request_env(&mut environment, request);
+        let spec = ExecSpec {
+            argv: argv.to_vec(),
+            environment: environment.into_iter().collect(),
+        };
+        Ok((helper, Self { control, spec }))
+    }
+
+    async fn wait_ready(&mut self) -> Result<()> {
+        ensure!(
+            self.control.read_u8().await? == HELPER_READY,
+            "startup helper failed"
+        );
+        Ok(())
+    }
+
+    // Sending the configured command also authorizes it to run. Do this only after
+    // the receiving task owns a Group and can kill it during startup or shutdown.
+    async fn authorize(mut self) -> Result<()> {
+        self.wait_ready().await?;
+        let payload = Zeroizing::new(serde_json::to_vec(&self.spec)?);
+        self.control.write_all(&payload).await?;
+        self.control.shutdown().await?;
+        ensure!(
+            self.control.read(&mut [0]).await? == 0,
+            "configured command failed to start"
+        );
+        Ok(())
+    }
+}
+
+pub fn launch_child() -> ExitCode {
+    let control = || -> Result<StdUnixStream> {
+        let fd = std::env::var(STARTUP_FD)?.parse::<RawFd>()?;
+        // SAFETY: fcntl validates this raw descriptor before Rust takes ownership.
+        ensure!(
+            fd > 2 && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
+            "invalid startup socket"
+        );
+        // SAFETY: The validated descriptor belongs to this new process.
+        Ok(unsafe { StdUnixStream::from_raw_fd(fd) })
+    };
+    let Ok(mut control) = control() else {
+        return ExitCode::FAILURE;
+    };
+    let mut exec = || -> Result<()> {
+        fcntl_setfd(&control, FdFlags::CLOEXEC)?;
+        control.write_all(&[HELPER_READY])?;
+        let spec: ExecSpec = serde_json::from_reader(std::io::BufReader::new(&control))?;
+        let (program, arguments) = spec.argv.split_first().context("missing command")?;
+        Err(Command::new(program)
+            .args(arguments)
+            .env_clear()
+            .envs(spec.environment)
+            .exec()
+            .into())
+    };
+    // Successful exec closes the control descriptor without returning. Anything
+    // else signals a startup error rather than an explicit denial.
+    let _ = exec();
+    let _ = control.write_all(&[EXEC_FAILED]);
+    ExitCode::FAILURE
+}
+
 pub struct Job {
     pub request: Arc<Request>,
     pub serve: Arc<Serve>,
@@ -127,9 +247,11 @@ pub struct Job {
 impl Job {
     pub async fn run(mut self, launcher: Launcher, decide: impl FnOnce(Decision)) {
         let mode = self.serve.mode;
-        let mut command = Command::new(&self.serve.command[0]);
-        command.args(&self.serve.command[1..]).envs(&self.serve.env);
-        set_request_env(&mut command, &self.request);
+        let Ok((mut command, startup)) =
+            Startup::prepare(&self.serve.command, &self.serve.env, &self.request)
+        else {
+            return;
+        };
         command.stdin(Stdio::piped()).stdout(
             if mode == Mode::Pinentry || self.request.submission.kind == Kind::Secret {
                 Stdio::piped()
@@ -148,7 +270,10 @@ impl Job {
         let decision = tokio::select! {
             biased;
             _ = self.cancelled.changed() => None,
-            result = interact(&mut group, mode, &self.request) => result.ok(),
+            result = async {
+                startup.authorize().await?;
+                interact(&mut group, mode, &self.request).await
+            } => result.ok(),
         };
         if let Some(decision) = decision {
             decide(decision);
@@ -167,12 +292,13 @@ pub struct HookJob {
 
 impl HookJob {
     pub async fn run(mut self, launcher: Launcher, log: HookLog) {
-        let mut command = Command::new(&self.hook.on_request[0]);
-        command
-            .args(&self.hook.on_request[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        set_request_env(&mut command, &self.request);
+        let Ok((mut command, startup)) =
+            Startup::prepare(&self.hook.on_request, &BTreeMap::new(), &self.request)
+        else {
+            log.write("could not start");
+            return;
+        };
+        command.stdin(Stdio::null()).stdout(Stdio::null());
 
         let remaining =
             Duration::from_secs(self.hook.timeout_secs).saturating_sub(self.dispatched.elapsed());
@@ -186,7 +312,16 @@ impl HookJob {
             let Ok(child) = launcher.spawn(command, Some(Arc::new(self.slot))).await else {
                 return Some("could not start");
             };
-            match group.insert(child).exit_code().await {
+            group = Some(child);
+            if startup.authorize().await.is_err() {
+                return Some("could not start");
+            }
+            match group
+                .as_ref()
+                .expect("hook group assigned")
+                .exit_code()
+                .await
+            {
                 Ok(Some(0)) => None,
                 _ => Some("failed"),
             }
@@ -205,12 +340,11 @@ impl HookJob {
     }
 }
 
-fn set_request_env(command: &mut Command, request: &Request) {
+fn set_request_env(environment: &mut BTreeMap<OsString, OsString>, request: &Request) {
     let submission = &request.submission;
-    command
-        .env("UPE_ID", request.id.to_string())
-        .env("UPE_KIND", submission.kind.as_str())
-        .env("UPE_SOURCE", submission.source.as_str());
+    environment.insert("UPE_ID".into(), request.id.to_string().into());
+    environment.insert("UPE_KIND".into(), submission.kind.as_str().into());
+    environment.insert("UPE_SOURCE".into(), submission.source.as_str().into());
     for (name, value) in [
         ("UPE_PROMPT", Some(submission.prompt.as_str())),
         ("UPE_DESC", Some(submission.description.as_str())),
@@ -221,12 +355,10 @@ fn set_request_env(command: &mut Command, request: &Request) {
             submission.context.polkit_action.as_deref(),
         ),
     ] {
-        let value = value.unwrap_or("");
-        if value.contains('\0') {
-            command.env(name, value.replace('\0', "\u{fffd}"));
-        } else {
-            command.env(name, value);
-        }
+        environment.insert(
+            name.into(),
+            value.unwrap_or("").replace('\0', "\u{fffd}").into(),
+        );
     }
 }
 
@@ -584,6 +716,76 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use tokio::time::timeout;
+
+    #[test]
+    #[ignore = "runs in the gated child of the launcher test"]
+    fn launch_helper_entry() {
+        let _ = launch_child();
+        std::process::exit(1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_worker_handoff_cannot_start_the_configured_group() {
+        use crate::protocol::{Source, Status, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("descendant-pid");
+        let argv = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"sh -c 'trap "" TERM; printf "%s\n" "$$" > "$1"; exec sleep 60' sh "$1" & wait"#
+                .to_owned(),
+            "sh".to_owned(),
+            marker.to_string_lossy().into_owned(),
+        ];
+        let request = Request {
+            id: uuid::Uuid::new_v4(),
+            origin: crate::origin::inspect(None),
+            submission: Submission::new(Kind::Confirm, Source::Cli, "shutdown fixture".to_owned()),
+            created_ms: 0,
+            deadline_ms: 0,
+            state: Status::Pending,
+        };
+        let (mut helper, mut startup) =
+            Startup::prepare(&argv, &BTreeMap::new(), &request).unwrap();
+        helper.stdin(Stdio::null()).stdout(Stdio::null());
+
+        let (sender, mut queue) = mpsc::channel(1);
+        let handoff = tokio::spawn(async move { Launcher(sender).spawn(helper, None).await });
+        let launch = queue.recv().await.unwrap();
+        let group = Group::spawn(launch.command, launch.hook_slot).unwrap();
+        let pid = group.leader;
+        let process = std::fs::read_link(format!("/proc/{}/exe", pid.as_raw_nonzero())).unwrap();
+        assert_eq!(
+            process,
+            std::env::current_exe().unwrap(),
+            "configured program execed before group handoff"
+        );
+        timeout(Duration::from_secs(3), startup.wait_ready())
+            .await
+            .expect("worker's helper did not reach the gate")
+            .expect("helper exited before reporting its gate");
+        assert!(!marker.exists(), "configured code ran before group handoff");
+
+        // Shut down the receiving job while the worker still owns the process.
+        handoff.abort();
+        assert!(matches!(handoff.await, Err(error) if error.is_cancelled()));
+        drop(startup);
+        let Err(Ok(group)) = launch.response.send(Ok(group)) else {
+            panic!("shutdown left the receiver open");
+        };
+        // The runtime can close before it polls a late cleanup task.
+        drop(group);
+
+        timeout(Duration::from_secs(3), async {
+            while test_kill_process(pid) != Err(Errno::SRCH) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shutdown left the worker's helper process running");
+        assert!(!marker.exists(), "configured code ran while shutting down");
+    }
 
     #[tokio::test]
     async fn launch_does_not_block_the_reactor_and_cancellation_cleans_up_a_late_child() {

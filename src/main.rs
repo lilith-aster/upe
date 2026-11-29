@@ -15,7 +15,7 @@ mod tui;
 
 use anyhow::Result;
 use clap::Parser;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -46,8 +46,15 @@ impl Applet {
     }
 }
 
+fn main() -> ExitCode {
+    if std::env::args_os().next().as_deref() == Some(OsStr::new(serve::LAUNCH_CHILD)) {
+        return serve::launch_child();
+    }
+    run_app()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+async fn run_app() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
