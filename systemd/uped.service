@@ -6,3 +6,6 @@ After=uped.socket
 [Service]
 ExecStart=%h/.local/bin/uped
 Restart=on-failure
+# 64 cache entries * 8 KiB max secret = 512 KiB locked arena (1M includes page alignment headroom).
+LimitMEMLOCK=1M
+LimitCORE=0

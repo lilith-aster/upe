@@ -1,11 +1,13 @@
-use crate::protocol::{DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS};
-use anyhow::{Context, Result, ensure};
+use crate::protocol::{DEFAULT_TIMEOUT_SECS, Kind, MAX_TIMEOUT_SECS, Source};
+use anyhow::{Context, Result, bail, ensure};
 use glob::Pattern;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const MAX_CACHE_TTL_SECS: u64 = 365 * 86_400;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -14,15 +16,75 @@ struct Settings {
     frontend: FrontendSettings,
     serve: BTreeMap<String, Serve>,
     hook: Option<Hook>,
+    cache: Vec<CacheRuleSettings>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DaemonSettings {
     max_pending_secs: Option<u64>,
-    // The setting is reserved for the audit implementation.
-    #[serde(rename = "audit_log")]
-    _audit_log: Option<PathBuf>,
+    audit_log: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum CacheKeyField {
+    #[serde(rename = "source")]
+    Source,
+    #[serde(rename = "kind")]
+    Kind,
+    #[serde(rename = "gpg.keygrip")]
+    GpgKeygrip,
+    #[serde(rename = "polkit_action", alias = "polkit.action")]
+    PolkitAction,
+    #[serde(rename = "unit")]
+    Unit,
+    #[serde(rename = "prompt")]
+    Prompt,
+    #[serde(rename = "title")]
+    Title,
+    #[serde(rename = "description")]
+    Description,
+    #[serde(rename = "origin.exe")]
+    OriginExe,
+    #[serde(rename = "origin.parent_exe")]
+    OriginParentExe,
+    #[serde(rename = "ask_password.id")]
+    AskPasswordId,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CacheMatchSettings {
+    source: Option<Source>,
+    kind: Option<Kind>,
+    polkit_action: Option<String>,
+    unit: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheRuleSettings {
+    #[serde(default, rename = "match")]
+    matcher: CacheMatchSettings,
+    key: Vec<CacheKeyField>,
+    ttl_secs: u64,
+    max_uses: u32,
+}
+
+#[derive(Clone)]
+pub struct CacheMatch {
+    pub source: Option<Source>,
+    pub kind: Option<Kind>,
+    pub polkit_action: Option<Pattern>,
+    pub unit: Option<Pattern>,
+}
+
+#[derive(Clone)]
+pub struct CacheRule {
+    pub matcher: CacheMatch,
+    pub key: Vec<CacheKeyField>,
+    pub ttl_secs: u64,
+    pub max_uses: u32,
 }
 
 #[derive(Default, Deserialize)]
@@ -62,10 +124,12 @@ fn default_hook_timeout() -> u64 {
 
 pub struct Config {
     pub max_pending_secs: u64,
+    pub audit_log: Option<PathBuf>,
     allow_cgroups: Option<Vec<Pattern>>,
     deny_cgroups: Vec<Pattern>,
     pub serve: BTreeMap<String, Arc<Serve>>,
     pub hook: Option<Arc<Hook>>,
+    pub cache: Vec<CacheRule>,
 }
 
 impl Config {
@@ -79,6 +143,13 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn for_test(max_pending_secs: u64) -> Result<Self> {
         Self::new(Settings::default(), Some(max_pending_secs))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_str_for_test(text: &str, max_pending_override: Option<u64>) -> Result<Self> {
+        let settings =
+            toml::from_str(text).map_err(|error| anyhow::anyhow!("{}", error.message()))?;
+        Self::new(settings, max_pending_override)
     }
 
     fn read(path: &Path, max_pending_override: Option<u64>) -> Result<Self> {
@@ -103,6 +174,11 @@ impl Config {
             (1..=MAX_TIMEOUT_SECS).contains(&max_pending_secs),
             "maximum pending time must be between 1 and {MAX_TIMEOUT_SECS} seconds"
         );
+        let audit_log = settings
+            .daemon
+            .audit_log
+            .map(expand_audit_log)
+            .transpose()?;
         for (name, serve) in &settings.serve {
             ensure!(!name.is_empty(), "empty serve name");
             ensure!(
@@ -123,8 +199,14 @@ impl Config {
             );
             ensure!(hook.timeout_secs > 0, "hook.timeout_secs must be positive");
         }
+        let cache = settings
+            .cache
+            .into_iter()
+            .map(compile_cache_rule)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             max_pending_secs,
+            audit_log,
             allow_cgroups: settings
                 .frontend
                 .allow_cgroups
@@ -137,6 +219,7 @@ impl Config {
                 .map(|(name, serve)| (name, Arc::new(serve)))
                 .collect(),
             hook: settings.hook.map(Arc::new),
+            cache,
         })
     }
 
@@ -161,6 +244,74 @@ impl Config {
             && !matches(&self.deny_cgroups)
             && self.allow_cgroups.as_deref().is_none_or(matches)
     }
+}
+
+fn expand_audit_log(path: PathBuf) -> Result<PathBuf> {
+    let raw = path.to_string_lossy();
+    ensure!(
+        !path.as_os_str().is_empty(),
+        "daemon.audit_log must not be empty"
+    );
+    ensure!(
+        !raw.contains('\0'),
+        "daemon.audit_log must not contain NUL bytes"
+    );
+    let expanded = if path == Path::new("~") {
+        bail!("daemon.audit_log must name a file, not the home directory");
+    } else if let Ok(rest) = path.strip_prefix("~") {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .context("daemon.audit_log with ~/ requires an absolute HOME")?;
+        ensure!(
+            !rest.as_os_str().is_empty(),
+            "daemon.audit_log must name a file"
+        );
+        home.join(rest)
+    } else {
+        ensure!(
+            !raw.starts_with('~'),
+            "daemon.audit_log only supports ~/ home expansion"
+        );
+        path
+    };
+    ensure!(
+        expanded.is_absolute(),
+        "daemon.audit_log must be an absolute path or start with ~/"
+    );
+    ensure!(
+        expanded.file_name().is_some(),
+        "daemon.audit_log must name a file"
+    );
+    Ok(expanded)
+}
+
+fn compile_cache_rule(rule: CacheRuleSettings) -> Result<CacheRule> {
+    ensure!(!rule.key.is_empty(), "cache rule key must not be empty");
+    ensure!(
+        (1..=MAX_CACHE_TTL_SECS).contains(&rule.ttl_secs),
+        "cache rule ttl_secs must be between 1 and {MAX_CACHE_TTL_SECS} seconds"
+    );
+    ensure!(rule.max_uses > 0, "cache rule max_uses must be positive");
+    let compile_optional = |value: Option<String>, field: &str| -> Result<Option<Pattern>> {
+        value
+            .map(|text| {
+                ensure!(!text.is_empty(), "cache match {field} must not be empty");
+                Pattern::new(&text).with_context(|| format!("invalid cache match {field} glob"))
+            })
+            .transpose()
+    };
+    Ok(CacheRule {
+        matcher: CacheMatch {
+            source: rule.matcher.source,
+            kind: rule.matcher.kind,
+            polkit_action: compile_optional(rule.matcher.polkit_action, "polkit_action")?,
+            unit: compile_optional(rule.matcher.unit, "unit")?,
+        },
+        key: rule.key,
+        ttl_secs: rule.ttl_secs,
+        max_uses: rule.max_uses,
+    })
 }
 
 fn valid_command(command: &[String]) -> bool {
@@ -215,6 +366,83 @@ mod tests {
         ] {
             let settings = toml::from_str::<Settings>(text).unwrap();
             assert!(Config::new(settings, None).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn cache_configuration_validates_fields_and_rejects_clear_on() {
+        let valid = r#"
+[[cache]]
+match = { source = "pinentry", kind = "secret" }
+key = ["source", "gpg.keygrip"]
+ttl_secs = 600
+max_uses = 20
+
+[[cache]]
+match = { source = "polkit", polkit_action = "org.freedesktop.systemd1.*", unit = "session-*.scope" }
+key = ["source", "polkit_action", "unit"]
+ttl_secs = 60
+max_uses = 2
+"#;
+        let config = Config::from_str_for_test(valid, None).unwrap();
+        assert_eq!(config.cache.len(), 2);
+        assert_eq!(config.cache[0].matcher.source, Some(Source::Pinentry));
+        assert_eq!(config.cache[0].ttl_secs, 600);
+        assert_eq!(config.cache[0].max_uses, 20);
+        assert_eq!(
+            config.cache[0].key,
+            vec![CacheKeyField::Source, CacheKeyField::GpgKeygrip]
+        );
+
+        for invalid in [
+            // clear_on must not be accepted
+            "[[cache]]\nmatch = { source = 'pinentry' }\nkey = ['source']\nttl_secs = 60\nmax_uses = 1\nclear_on = ['error']",
+            // empty key
+            "[[cache]]\nmatch = { source = 'pinentry' }\nkey = []\nttl_secs = 60\nmax_uses = 1",
+            // unknown key field
+            "[[cache]]\nmatch = { source = 'pinentry' }\nkey = ['unknown']\nttl_secs = 60\nmax_uses = 1",
+            // zero ttl
+            "[[cache]]\nmatch = { source = 'pinentry' }\nkey = ['source']\nttl_secs = 0\nmax_uses = 1",
+            // excessive ttl
+            "[[cache]]\nmatch = { source = 'pinentry' }\nkey = ['source']\nttl_secs = 999999999\nmax_uses = 1",
+            // zero max_uses
+            "[[cache]]\nmatch = { source = 'pinentry' }\nkey = ['source']\nttl_secs = 60\nmax_uses = 0",
+            // empty match pattern
+            "[[cache]]\nmatch = { unit = '' }\nkey = ['source']\nttl_secs = 60\nmax_uses = 1",
+            // unknown match field
+            "[[cache]]\nmatch = { unknown = 'x' }\nkey = ['source']\nttl_secs = 60\nmax_uses = 1",
+        ] {
+            assert!(
+                Config::from_str_for_test(invalid, None).is_err(),
+                "expected invalid cache config: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_log_expands_tilde_and_rejects_relative_or_empty_paths() {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap();
+        let expanded = expand_audit_log(PathBuf::from("~/.local/state/upe/audit.jsonl")).unwrap();
+        assert_eq!(expanded, home.join(".local/state/upe/audit.jsonl"));
+        assert_eq!(
+            expand_audit_log(PathBuf::from("/var/tmp/upe-audit.jsonl")).unwrap(),
+            PathBuf::from("/var/tmp/upe-audit.jsonl")
+        );
+        for invalid in [
+            "",
+            "~",
+            "~/",
+            "~other/audit.jsonl",
+            "relative/audit.jsonl",
+            "/",
+        ] {
+            assert!(
+                expand_audit_log(PathBuf::from(invalid)).is_err(),
+                "expected invalid audit_log path: {invalid:?}"
+            );
         }
     }
 }

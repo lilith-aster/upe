@@ -32,6 +32,17 @@ enum Command {
     },
     /// Submit a prompt and wait for the answer.
     Ask(Ask),
+    /// Manage the password cache.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Clear all cached secrets.
+    Clear,
 }
 
 #[derive(Args)]
@@ -106,6 +117,9 @@ pub async fn run(cli: Cli) -> Result<()> {
                 ensure!(secret.is_none(), "unexpected secret from uped");
             }
         }
+        Command::Cache {
+            command: CacheCommand::Clear,
+        } => client::change(Frontend::CacheClear).await?,
     }
     Ok(())
 }

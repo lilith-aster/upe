@@ -1,3 +1,5 @@
+use crate::audit::{AuditEvent, AuditLog};
+use crate::cache::{self, CacheStore, RequestCachePlan};
 use crate::config::Config;
 use crate::origin;
 use crate::protocol::{
@@ -7,6 +9,7 @@ use crate::protocol::{
 use crate::runtime::{Listeners, peer_pid};
 use crate::serve::{self, Decision};
 use anyhow::{Context, Result, bail, ensure};
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -42,6 +45,22 @@ struct Answer {
     delivered: Option<oneshot::Sender<bool>>,
 }
 
+enum Enqueue {
+    CacheHit {
+        id: Uuid,
+        kind: Kind,
+        source: Source,
+        reply: Reply,
+    },
+    Pending {
+        id: Uuid,
+        deadline: Instant,
+        not_after: Option<u64>,
+        response: oneshot::Receiver<Outcome>,
+        track_in_flight: bool,
+    },
+}
+
 #[derive(Default)]
 struct State {
     pending: BTreeMap<Uuid, Pending>,
@@ -49,6 +68,7 @@ struct State {
     online_frontends: usize,
     shutting_down: bool,
     jobs: JoinSet<()>,
+    cache: Option<CacheStore>,
 }
 
 struct Daemon {
@@ -59,19 +79,90 @@ struct Daemon {
     hook_log: serve::HookLog,
     hook_slots: Arc<Semaphore>,
     hook_shutdown: watch::Sender<bool>,
+    cache_timer: watch::Sender<Option<Instant>>,
+    audit: Option<AuditLog>,
 }
 
 impl Daemon {
     fn new(config: Config) -> Result<Self> {
+        Self::new_with_dumpable(config, true)
+    }
+
+    fn new_with_dumpable(config: Config, set_dumpable: bool) -> Result<Self> {
+        let cache = init_cache(&config, set_dumpable);
+        let audit = config
+            .audit_log
+            .as_deref()
+            .map(AuditLog::start)
+            .transpose()?;
         Ok(Self {
             config,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                cache,
+                ..State::default()
+            }),
             snapshots: watch::channel(Arc::new(Snapshot::default())).0,
             launcher: serve::Launcher::start()?,
             hook_log: serve::HookLog::start()?,
             hook_slots: Arc::new(Semaphore::new(MAX_HOOKS)),
             hook_shutdown: watch::channel(false).0,
+            cache_timer: watch::channel(None).0,
+            audit,
         })
+    }
+
+    fn start_cache_expiry(self: &Arc<Self>) {
+        if self.state().cache.is_none() {
+            return;
+        }
+        let daemon = Arc::downgrade(self);
+        let mut updates = self.cache_timer.subscribe();
+        let mut shutdown = self.hook_shutdown.subscribe();
+        self.state().jobs.spawn(async move {
+            loop {
+                let deadline = *updates.borrow_and_update();
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|ending| *ending) => return,
+                    changed = updates.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = async {
+                        if let Some(at) = deadline {
+                            tokio::time::sleep_until(at).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        let Some(daemon) = daemon.upgrade() else {
+                            return;
+                        };
+                        let next = {
+                            let mut state = daemon.state();
+                            state.cache.as_mut().map(|cache| {
+                                cache.purge_expired(Instant::now());
+                                cache.next_expiry()
+                            })
+                        };
+                        if let Some(expiry) = next {
+                            daemon.notify_cache_timer(expiry);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn notify_cache_timer(&self, expiry: Option<Instant>) {
+        self.cache_timer.send_replace(expiry);
+    }
+
+    fn emit_audit(&self, event: Option<AuditEvent>) {
+        if let (Some(audit), Some(event)) = (&self.audit, event) {
+            audit.record(event);
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -96,23 +187,19 @@ impl Daemon {
         let mut state = self.state();
         state.shutting_down = true;
         self.hook_shutdown.send_replace(true);
+        if let Some(cache) = state.cache.as_mut() {
+            cache.clear();
+        }
+        self.notify_cache_timer(None);
         state.pending.clear();
         std::mem::take(&mut state.jobs)
     }
 
-    fn enqueue(
-        self: &Arc<Self>,
-        submission: Submission,
-        pid: Option<i32>,
-    ) -> Result<(Uuid, Instant, Option<u64>, oneshot::Receiver<Outcome>)> {
+    fn enqueue(self: &Arc<Self>, submission: Submission, pid: Option<i32>) -> Result<Enqueue> {
         submission.validate()?;
         let origin = origin::inspect(pid);
         let mut state = self.state();
         ensure!(!state.shutting_down, "daemon is shutting down");
-        ensure!(
-            state.pending.len() < MAX_PENDING,
-            "too many pending requests"
-        );
         let id = loop {
             let id = Uuid::new_v4();
             if !state.pending.contains_key(&id) {
@@ -130,7 +217,6 @@ impl Daemon {
             .min(Duration::from_secs(seconds));
         let deadline = Instant::now() + duration;
         let created_ms = now_ms();
-        let (response, receiver) = oneshot::channel();
         let request = Arc::new(Request {
             id,
             origin,
@@ -139,6 +225,67 @@ impl Daemon {
             deadline_ms: created_ms.saturating_add(duration.as_millis() as u64),
             state: Status::Pending,
         });
+
+        let mut track_in_flight = false;
+        let mut next_expiry = None;
+        if state.cache.is_some() {
+            match cache::plan_request(&self.config.cache, &request) {
+                RequestCachePlan::Bypass => {}
+                RequestCachePlan::InvalidateOnly { key } => {
+                    if let Some(cache) = state.cache.as_mut() {
+                        cache.invalidate(&key);
+                        next_expiry = Some(cache.next_expiry());
+                    }
+                }
+                RequestCachePlan::InvalidateAndRetry { ticket } => {
+                    if let Some(cache) = state.cache.as_mut() {
+                        cache.invalidate(&ticket.key);
+                        if deadline > Instant::now() {
+                            cache.register_in_flight(id, ticket);
+                            track_in_flight = true;
+                        }
+                        next_expiry = Some(cache.next_expiry());
+                    }
+                }
+                RequestCachePlan::LookupOrStore { ticket } => {
+                    if deadline > Instant::now()
+                        && let Some(cache) = state.cache.as_mut()
+                    {
+                        let now = Instant::now();
+                        if let Some(secret) = cache.lookup(&ticket.key, now)
+                            && validate_answer(&request, Some(&secret)).is_ok()
+                        {
+                            let expiry = cache.next_expiry();
+                            drop(state);
+                            self.notify_cache_timer(expiry);
+                            return Ok(Enqueue::CacheHit {
+                                id,
+                                kind: request.submission.kind,
+                                source: request.submission.source,
+                                reply: Reply::Outcome {
+                                    status: Status::Answered,
+                                    secret: Some(secret),
+                                },
+                            });
+                        }
+                        cache.register_in_flight(id, ticket);
+                        track_in_flight = true;
+                        next_expiry = Some(cache.next_expiry());
+                    }
+                }
+            }
+        }
+        if let Some(expiry) = next_expiry {
+            self.notify_cache_timer(expiry);
+        }
+
+        if state.pending.len() >= MAX_PENDING {
+            if track_in_flight && let Some(cache) = state.cache.as_mut() {
+                cache.remove_in_flight(&id);
+            }
+            bail!("too many pending requests");
+        }
+        let (response, receiver) = oneshot::channel();
         let (cancel_serves, cancelled) = watch::channel(());
         state.pending.insert(
             id,
@@ -150,12 +297,23 @@ impl Daemon {
             },
         );
         if deadline <= Instant::now() {
-            self.finish(&mut state, id, Status::Expired, None);
+            if track_in_flight && let Some(cache) = state.cache.as_mut() {
+                cache.remove_in_flight(&id);
+            }
+            let audit_event = self.finish(&mut state, id, Status::Expired, None);
+            drop(state);
+            self.emit_audit(audit_event);
         } else {
             self.dispatch(&mut state, request, cancelled);
             self.publish(&state);
         }
-        Ok((id, deadline, not_after, receiver))
+        Ok(Enqueue::Pending {
+            id,
+            deadline,
+            not_after,
+            response: receiver,
+            track_in_flight,
+        })
     }
 
     fn dispatch(
@@ -203,11 +361,20 @@ impl Daemon {
         }
     }
 
-    fn finish(&self, state: &mut State, id: Uuid, status: Status, answer: Option<Answer>) {
-        let Some(pending) = state.pending.remove(&id) else {
-            return;
-        };
+    fn finish(
+        &self,
+        state: &mut State,
+        id: Uuid,
+        status: Status,
+        answer: Option<Answer>,
+    ) -> Option<AuditEvent> {
+        let pending = state.pending.remove(&id)?;
         drop(pending.cancel_serves);
+        if status != Status::Answered
+            && let Some(cache) = state.cache.as_mut()
+        {
+            cache.remove_in_flight(&id);
+        }
         let (channel, secret, delivered) = answer.map_or((None, None, None), |answer| {
             (Some(answer.channel), answer.secret, answer.delivered)
         });
@@ -224,21 +391,24 @@ impl Daemon {
             delivered,
         };
         if let Err(outcome) = pending.response.send(outcome) {
-            self.record(state, outcome.history, false);
+            Some(self.record(state, outcome.history, false))
         } else {
             self.publish(state);
+            None
         }
     }
 
-    fn record(&self, state: &mut State, mut history: History, delivered: bool) {
+    fn record(&self, state: &mut State, mut history: History, delivered: bool) -> AuditEvent {
         if !delivered && matches!(history.status, Status::Answered | Status::Denied) {
             history.status = Status::Cancelled;
             history.channel = None;
         }
         history.finished_ms = now_ms();
+        let event = AuditEvent::from(&history);
         state.history.push_front(history);
         state.history.truncate(MAX_HISTORY);
         self.publish(state);
+        event
     }
 
     async fn resolve(
@@ -287,7 +457,9 @@ impl Daemon {
         );
         let id = pending.request.id;
         if pending.deadline <= Instant::now() {
-            self.finish(&mut state, id, Status::Expired, None);
+            let event = self.finish(&mut state, id, Status::Expired, None);
+            drop(state);
+            self.emit_audit(event);
             bail!("request expired");
         }
         if !deny {
@@ -299,7 +471,7 @@ impl Daemon {
             Status::Answered
         };
         let (delivered, receipt) = oneshot::channel();
-        self.finish(
+        let event = self.finish(
             &mut state,
             id,
             status,
@@ -309,6 +481,8 @@ impl Daemon {
                 delivered: Some(delivered),
             }),
         );
+        drop(state);
+        self.emit_audit(event);
         Ok(receipt)
     }
 
@@ -318,7 +492,9 @@ impl Daemon {
             return;
         };
         if pending.deadline <= Instant::now() {
-            self.finish(&mut state, id, Status::Expired, None);
+            let event = self.finish(&mut state, id, Status::Expired, None);
+            drop(state);
+            self.emit_audit(event);
             return;
         }
         let (status, secret) = match decision {
@@ -330,7 +506,7 @@ impl Daemon {
                 (Status::Answered, secret)
             }
         };
-        self.finish(
+        let event = self.finish(
             &mut state,
             id,
             status,
@@ -340,6 +516,22 @@ impl Daemon {
                 delivered: None,
             }),
         );
+        drop(state);
+        self.emit_audit(event);
+    }
+
+    fn clear_cache(&self) -> Result<()> {
+        let next_expiry = {
+            let mut state = self.state();
+            state.cache.as_mut().map(|cache| {
+                cache.clear();
+                cache.next_expiry()
+            })
+        };
+        if let Some(expiry) = next_expiry {
+            self.notify_cache_timer(expiry);
+        }
+        Ok(())
     }
 
     fn attach(&self) -> Attachment<'_> {
@@ -347,6 +539,46 @@ impl Daemon {
         state.online_frontends += 1;
         self.publish(&state);
         Attachment { daemon: self }
+    }
+}
+
+fn init_cache(config: &Config, set_dumpable: bool) -> Option<CacheStore> {
+    if config.cache.is_empty() {
+        return None;
+    }
+    if set_dumpable && let Err(error) = set_dumpable_behavior(DumpableBehavior::NotDumpable) {
+        eprintln!("upe: password cache disabled: {error}");
+        return None;
+    }
+    match CacheStore::new() {
+        Ok(store) => Some(store),
+        Err(error) => {
+            eprintln!("upe: password cache disabled: {error:#}");
+            None
+        }
+    }
+}
+
+struct InFlightGuard {
+    daemon: Arc<Daemon>,
+    id: Uuid,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.daemon.state();
+            if let Some(cache) = state.cache.as_mut() {
+                cache.remove_in_flight(&self.id);
+            }
+        }
     }
 }
 
@@ -411,9 +643,48 @@ async fn submit(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> {
     let (reader, mut writer) = stream.split();
     let mut reader = crate::protocol::FrameReader::new(reader);
     let command = tokio::time::timeout(IO_TIMEOUT, reader.receive(COMMAND_FRAME)).await?;
-    let (id, deadline, not_after, mut response) =
+    let (id, deadline, not_after, mut response, mut guard) =
         match command.and_then(|cmd| daemon.enqueue(cmd, pid)) {
-            Ok(pending) => pending,
+            Ok(Enqueue::CacheHit {
+                id,
+                kind,
+                source,
+                reply,
+            }) => {
+                let result = send(&mut writer, &reply).await;
+                drop(reply);
+                let event = {
+                    let mut state = daemon.state();
+                    daemon.record(
+                        &mut state,
+                        History {
+                            id,
+                            kind,
+                            source,
+                            status: Status::Answered,
+                            channel: Some(Channel::Cache),
+                            finished_ms: 0,
+                        },
+                        result.is_ok(),
+                    )
+                };
+                daemon.emit_audit(Some(event));
+                return result;
+            }
+            Ok(Enqueue::Pending {
+                id,
+                deadline,
+                not_after,
+                response,
+                track_in_flight,
+            }) => {
+                let guard = track_in_flight.then(|| InFlightGuard {
+                    daemon: daemon.clone(),
+                    id,
+                    active: true,
+                });
+                (id, deadline, not_after, response, guard)
+            }
             Err(error) => return send(&mut writer, error_reply(error)).await,
         };
     let outcome = tokio::select! {
@@ -425,17 +696,56 @@ async fn submit(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<()> {
                 || not_after
                     .is_some_and(|value| crate::protocol::monotonic_remaining(value).is_zero());
             let status = if expired { Status::Expired } else { Status::Cancelled };
-            daemon.finish(&mut daemon.state(), id, status, None);
+            let event = {
+                let mut state = daemon.state();
+                daemon.finish(&mut state, id, status, None)
+            };
+            daemon.emit_audit(event);
             return Ok(());
         }
         _ = tokio::time::sleep_until(deadline) => {
-            daemon.finish(&mut daemon.state(), id, Status::Expired, None);
+            let event = {
+                let mut state = daemon.state();
+                daemon.finish(&mut state, id, Status::Expired, None)
+            };
+            daemon.emit_audit(event);
             response.await?
         }
     };
-    let result = send(&mut writer, outcome.reply).await;
-    daemon.record(&mut daemon.state(), outcome.history, result.is_ok());
-    if let Some(delivered) = outcome.delivered {
+    let Outcome {
+        reply,
+        history,
+        delivered,
+    } = outcome;
+    let result = send(&mut writer, &reply).await;
+    let mut next_expiry = None;
+    let event = {
+        let mut state = daemon.state();
+        if let Some(guard) = guard.as_mut() {
+            guard.disarm();
+            if result.is_ok()
+                && !state.shutting_down
+                && let Reply::Outcome {
+                    status: Status::Answered,
+                    secret: Some(secret),
+                } = &reply
+            {
+                if let Some(cache) = state.cache.as_mut() {
+                    cache.store_delivered(id, secret, Instant::now());
+                    next_expiry = Some(cache.next_expiry());
+                }
+            } else if let Some(cache) = state.cache.as_mut() {
+                cache.remove_in_flight(&id);
+            }
+        }
+        daemon.record(&mut state, history, result.is_ok())
+    };
+    drop(reply);
+    if let Some(expiry) = next_expiry {
+        daemon.notify_cache_timer(expiry);
+    }
+    daemon.emit_audit(Some(event));
+    if let Some(delivered) = delivered {
         let _ = delivered.send(result.is_ok());
     }
     result
@@ -486,6 +796,7 @@ async fn handle_frontend(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<
         Frontend::TuiDeny { id } => {
             command_reply(daemon.resolve(&id, true, None, Channel::Tui).await)
         }
+        Frontend::CacheClear => command_reply(daemon.clear_cache()),
     };
     send(&mut writer, reply).await
 }
@@ -509,6 +820,7 @@ async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let daemon = Arc::new(Daemon::new(config)?);
+    daemon.start_cache_expiry();
     let requests = Arc::new(Semaphore::new(64));
     let frontends = Arc::new(Semaphore::new(64));
 
@@ -547,5 +859,138 @@ async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
     let mut jobs = daemon.shutdown();
     drop(sockets);
     while jobs.join_next().await.is_some() {}
+    if daemon.audit.is_some() {
+        let daemon_audit = daemon.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(audit) = &daemon_audit.audit {
+                audit.shutdown();
+            }
+        })
+        .await;
+    }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    #[tokio::test]
+    async fn expiry_timer_actively_wipes_locked_cache_without_lookup() {
+        let config = Config::from_str_for_test(
+            r#"
+[[cache]]
+match = { source = "pinentry" }
+key = ["source", "gpg.keygrip"]
+ttl_secs = 1
+max_uses = 5
+"#,
+            None,
+        )
+        .unwrap();
+        // Avoid toggling process-wide dumpability in the shared unit-test runner;
+        // dedicated integration tests verify PR_SET_DUMPABLE=0 on the uped process.
+        let daemon = Arc::new(Daemon::new_with_dumpable(config, false).unwrap());
+        daemon.start_cache_expiry();
+
+        let mut submission = Submission::new(Kind::Secret, Source::Pinentry, "PIN:".to_owned());
+        submission.context.allow_external_password_cache = true;
+        submission.context.keyinfo = Some("n/0123456789abcdef0123456789abcdef01234567".to_owned());
+
+        let Enqueue::Pending { id, .. } = daemon.enqueue(submission, None).unwrap() else {
+            panic!("expected cache miss");
+        };
+        let secret = Secret::new(Zeroizing::new(b"timer-wipe-secret".to_vec())).unwrap();
+        {
+            let mut state = daemon.state();
+            let cache = state.cache.as_mut().unwrap();
+            cache.store_delivered(id, &secret, Instant::now());
+            assert_eq!(cache.len(), 1);
+            assert!(cache.arena_contains_nonzero());
+            daemon.notify_cache_timer(cache.next_expiry());
+        }
+
+        // Wait for the real background timer to wipe the locked arena without any lookup.
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            {
+                let state = daemon.state();
+                let cache = state.cache.as_ref().unwrap();
+                if cache.len() == 0 && !cache.arena_contains_nonzero() {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < until,
+                "cache expiry timer did not wipe arena"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let mut jobs = daemon.shutdown();
+        while jobs.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn store_after_clear_retry_or_shutdown_cannot_reinsert() {
+        let config = Config::from_str_for_test(
+            r#"
+[[cache]]
+match = { source = "pinentry" }
+key = ["source", "gpg.keygrip"]
+ttl_secs = 60
+max_uses = 5
+"#,
+            None,
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::new_with_dumpable(config, false).unwrap());
+
+        let make_sub = |error: &str| {
+            let mut sub = Submission::new(Kind::Secret, Source::Pinentry, "PIN:".to_owned());
+            sub.error = error.to_owned();
+            sub.context.allow_external_password_cache = true;
+            sub.context.keyinfo = Some("n/0123456789abcdef0123456789abcdef01234567".to_owned());
+            sub
+        };
+        let secret = Secret::new(Zeroizing::new(b"stale-secret".to_vec())).unwrap();
+
+        // 1. In-flight request invalidated by clear_cache cannot store later.
+        let Enqueue::Pending { id: id1, .. } = daemon.enqueue(make_sub(""), None).unwrap() else {
+            panic!();
+        };
+        daemon.clear_cache().unwrap();
+        {
+            let mut state = daemon.state();
+            let cache = state.cache.as_mut().unwrap();
+            cache.store_delivered(id1, &secret, Instant::now());
+            assert_eq!(cache.len(), 0);
+        }
+
+        // 2. In-flight request invalidated by SETERROR retry cannot reinsert stale answer,
+        //    while the retry request itself can store the fresh answer.
+        let Enqueue::Pending { id: id2, .. } = daemon.enqueue(make_sub(""), None).unwrap() else {
+            panic!();
+        };
+        let Enqueue::Pending { id: retry_id, .. } =
+            daemon.enqueue(make_sub("Bad passphrase"), None).unwrap()
+        else {
+            panic!();
+        };
+        {
+            let mut state = daemon.state();
+            let cache = state.cache.as_mut().unwrap();
+            cache.store_delivered(id2, &secret, Instant::now());
+            assert_eq!(cache.len(), 0);
+            let good = Secret::new(Zeroizing::new(b"fresh-secret".to_vec())).unwrap();
+            cache.store_delivered(retry_id, &good, Instant::now());
+            assert_eq!(cache.len(), 1);
+        }
+
+        // 3. Shutdown clears cache and prevents late store.
+        let mut jobs = daemon.shutdown();
+        while jobs.join_next().await.is_some() {}
+        assert_eq!(daemon.state().cache.as_ref().unwrap().len(), 0);
+    }
 }

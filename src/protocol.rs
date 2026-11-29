@@ -79,6 +79,11 @@ pub enum Channel {
     Cli,
     Tui,
     Serve,
+    Cache,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -94,6 +99,10 @@ pub struct ContextHint {
     pub ask_password: Option<AskPasswordHint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub polkit_details: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_external_password_cache: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinentry_repeat: bool,
 }
 
 impl ContextHint {
@@ -107,6 +116,8 @@ impl ContextHint {
             polkit_action: None,
             ask_password: None,
             polkit_details: BTreeMap::new(),
+            allow_external_password_cache: false,
+            pinentry_repeat: false,
         }
     }
 }
@@ -202,6 +213,12 @@ impl Submission {
                 "ask-password metadata requires an ask-password source"
             );
         }
+        if context.allow_external_password_cache || context.pinentry_repeat {
+            ensure!(
+                self.source == Source::Pinentry,
+                "pinentry cache metadata requires a pinentry source"
+            );
+        }
         Ok(())
     }
 }
@@ -239,6 +256,22 @@ impl Request {
     pub fn short_id(&self) -> String {
         short_id(self.id)
     }
+
+    pub fn requester_unit(&self) -> Option<&str> {
+        if let Some(hint) = &self.submission.context.ask_password {
+            hint.unit.as_deref()
+        } else {
+            self.origin.unit.as_deref()
+        }
+    }
+
+    pub fn requester_exe(&self) -> Option<&str> {
+        if let Some(hint) = &self.submission.context.ask_password {
+            hint.exe.as_deref()
+        } else {
+            self.origin.exe.as_deref()
+        }
+    }
 }
 
 pub fn short_id(id: Uuid) -> String {
@@ -273,6 +306,7 @@ pub enum Frontend {
     Deny { id: String },
     TuiAnswer { id: String, secret: Option<Secret> },
     TuiDeny { id: String },
+    CacheClear,
 }
 
 #[derive(Serialize, Deserialize)]
