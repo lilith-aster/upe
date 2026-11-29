@@ -78,6 +78,7 @@ pub enum Status {
 pub enum Channel {
     Cli,
     Tui,
+    Prompt,
     Serve,
 }
 
@@ -236,6 +237,14 @@ pub struct Request {
 }
 
 impl Request {
+    pub fn requester(&self) -> (Option<&str>, Option<&str>) {
+        if let Some(hint) = &self.submission.context.ask_password {
+            (hint.exe.as_deref(), hint.unit.as_deref())
+        } else {
+            (self.origin.exe.as_deref(), self.origin.unit.as_deref())
+        }
+    }
+
     pub fn short_id(&self) -> String {
         short_id(self.id)
     }
@@ -273,6 +282,8 @@ pub enum Frontend {
     Deny { id: String },
     TuiAnswer { id: String, secret: Option<Secret> },
     TuiDeny { id: String },
+    PromptAnswer { id: String, secret: Option<Secret> },
+    PromptDeny { id: String },
 }
 
 #[derive(Serialize, Deserialize)]

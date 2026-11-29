@@ -483,6 +483,12 @@ async fn handle_frontend(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<
         Frontend::TuiAnswer { id, secret } => {
             command_reply(daemon.resolve(&id, false, secret, Channel::Tui).await)
         }
+        Frontend::PromptAnswer { id, secret } => {
+            command_reply(daemon.resolve(&id, false, secret, Channel::Prompt).await)
+        }
+        Frontend::PromptDeny { id } => {
+            command_reply(daemon.resolve(&id, true, None, Channel::Prompt).await)
+        }
         Frontend::TuiDeny { id } => {
             command_reply(daemon.resolve(&id, true, None, Channel::Tui).await)
         }

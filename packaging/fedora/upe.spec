@@ -24,6 +24,7 @@ cargo build --release --locked --target-dir target
 
 %install
 install -Dpm 0755 target/release/upe %{buildroot}%{_bindir}/upe
+install -Dpm 0755 scripts/upe-signal %{buildroot}%{_libexecdir}/upe/upe-signal
 for applet in uped upe-tui upe-pinentry upe-askpass upe-polkit-agent upe-ask-password-agent upe-sysagent; do
     ln -s upe %{buildroot}%{_bindir}/"$applet"
 done
@@ -63,6 +64,7 @@ cargo test --locked --target-dir target
 %{_bindir}/upe-polkit-agent
 %{_bindir}/upe-ask-password-agent
 %{_bindir}/upe-sysagent
+%{_libexecdir}/upe/upe-signal
 %{_userunitdir}/uped.service
 %{_userunitdir}/uped.socket
 %{_userunitdir}/upe-polkit-agent.service
