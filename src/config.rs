@@ -60,6 +60,26 @@ fn default_hook_timeout() -> u64 {
     5
 }
 
+fn default_hook() -> Hook {
+    let script = Path::new("/usr/libexec/upe/upe-signal");
+    let exe = std::env::current_exe().ok();
+    let packaged = exe.as_deref() == Some(Path::new("/usr/bin/upe"));
+    let on_request = if packaged && script.is_file() {
+        vec![script.display().to_string()]
+    } else {
+        // Resolve the executable path rather than /proc/<pid>/exe, which becomes
+        // unreadable to launched children when uped sets PR_SET_DUMPABLE=0.
+        let program = exe
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or_else(|| "/proc/self/exe".into());
+        vec![program, "signal-ttys".into()]
+    };
+    Hook {
+        on_request,
+        timeout_secs: default_hook_timeout(),
+    }
+}
+
 pub struct Config {
     pub max_pending_secs: u64,
     allow_cgroups: Option<Vec<Pattern>>,
@@ -70,10 +90,12 @@ pub struct Config {
 
 impl Config {
     pub fn load(max_pending_override: Option<u64>) -> Result<Self> {
-        match config_path() {
+        let mut config = match config_path() {
             Some(path) => Self::read(&path, max_pending_override),
             None => Self::new(Settings::default(), max_pending_override),
-        }
+        }?;
+        config.hook.get_or_insert_with(|| Arc::new(default_hook()));
+        Ok(config)
     }
 
     #[cfg(test)]
@@ -216,5 +238,17 @@ mod tests {
             let settings = toml::from_str::<Settings>(text).unwrap();
             assert!(Config::new(settings, None).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn default_hook_targets_current_binary_signal_ttys_when_uninstalled() {
+        let hook = default_hook();
+        let expected = std::env::current_exe()
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        assert_eq!(hook.timeout_secs, 5);
+        assert_eq!(hook.on_request, vec![expected, "signal-ttys".to_owned()]);
     }
 }

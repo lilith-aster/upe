@@ -1,6 +1,6 @@
 # upe
 
-upe 将 GnuPG pinentry、SSH、sudo、Git 的 askpass、polkit 以及 systemd 密码提示交给用户级 `uped`。可以在本机终端或 SSH 会话中的 `upe-tui` 查看请求、确认或输入密码。uped 将每个请求广播给所有在线前端，并同时启动配置中的外部 pinentry 或审批程序。
+upe 将 GnuPG pinentry、SSH、sudo、Git 的 askpass、polkit 以及 systemd 密码提示交给用户级 `uped`。可以在前台控制终端直接运行 `upe`（或 `upe prompt`）、通过 SSH shell 钩子在提示符处自动弹出询问，或在本机及 SSH 会话的 `upe-tui` 中查看请求、确认或输入密码。uped 将每个请求广播给所有在线前端，并同时启动配置中的外部 pinentry 或审批程序。
 
 ## 安装
 
@@ -15,7 +15,7 @@ systemctl --user enable --now uped.socket
 upe state
 ```
 
-RPM 将命令安装在 `/usr/bin`。接入 GnuPG、SSH、sudo 或 Git 时，使用 `/usr/bin/upe-pinentry` 和 `/usr/bin/upe-askpass`。
+RPM 将命令安装在 `/usr/bin`，并将默认信号脚本安装在 `/usr/libexec/upe/upe-signal`。接入 GnuPG、SSH、sudo 或 Git 时，使用 `/usr/bin/upe-pinentry` 和 `/usr/bin/upe-askpass`。
 
 ### 从源码安装
 
@@ -47,6 +47,8 @@ upe ask '输入测试字符串'
 
 用方向键选择请求。密码请求按 `Enter` 打开掩码输入框，确认请求和消息按 `Enter` 或 `y` 确认。按 `n` 或 `d` 拒绝，`h` 查看最近 100 条结果，`q` 退出。提示到达时会发出 BEL。详情可用 Page Up 和 Page Down 滚动。底栏显示其他在线前端的数量。
 
+不带参数直接运行 `upe` 默认等价于 `upe prompt`：在前台控制终端里逐个处理当前待决请求（要求进程持有前台控制终端，未分配 PTY 时会提示使用 `ssh -t`）。加上 `--tty`（`upe prompt --tty`）会在结束后恢复之前的终端屏幕。询问过程中按 `Enter` 输入无回显密码或批准，`n` 拒绝，`Esc` 或 `Ctrl-C` 跳过并保留请求为待处理状态；若请求被其他渠道处理或过期，当前未提交的输入草稿会被立即清零并退出或切换到下一条。
+
 ```sh
 upe list
 upe list --json
@@ -70,6 +72,25 @@ export GIT_ASKPASS="$HOME/.local/bin/upe-askpass"
 ```
 
 `ssh-add -c` 的确认由 ssh-agent 发起。askpass 的密码须为单行，最长 1022 字节。运行 ssh-agent 的环境也需要有上述 SSH askpass 设置。
+
+### SSH 终端直接询问
+
+在交互式 SSH 会话中，可以通过 shell 钩子在回到提示符时自动于前台弹出 `upe prompt --tty`，不必手动常开 `upe-tui`：
+
+```sh
+# ~/.bashrc
+[[ -n ${SSH_CONNECTION-} ]] && eval "$(upe shell-init bash)"
+
+# ~/.zshrc
+[[ -n ${SSH_CONNECTION-} ]] && eval "$(upe shell-init zsh)"
+```
+
+钩子仅在交互式 shell 且设置了 `SSH_CONNECTION` 时生效，会在私有 `0700` 目录 `$XDG_RUNTIME_DIR/upe/ttys/` 中登记 shell PID、启动时间、控制终端设备与 `SSH_CONNECTION`，并在退出时自动注销（保留原有 `EXIT` trap 或 `zshexit` 钩子）。若启动前已存在 `USR1`（或 bash 下的 `URG`）处理器，初始化会跳过安装并给出提示。
+
+新请求到达时，`upe signal-ttys` 会校验进程启动时间与终端设备，向对应的控制终端写入经控制字符转义的 `upe: <source> <requester>` 提示和 BEL（`\x07`），再发送信号：
+
+- **Zsh**：发送 `SIGUSR1`，空闲位于 ZLE 时通过 `zle -I` 与 `zle reset-prompt` 弹出询问并重绘提示符和编辑缓冲；有前台任务时推迟到任务结束后的 `precmd` 运行。
+- **Bash（含 Bash 5.3）**：Bash 5.3 的 Readline 即使在没有用户 `USR1` trap 时也会在内核 `SigCgt` 中标记捕获 `SIGUSR1`（无 shell trap 时会按默认处理终止进程），且空闲时会推迟信号处理。因此 bash 钩子使用无害的 `SIGURG` 唤醒并核对 `USR1` trap 是否仍归 `upe` 所有（移除或替换 `USR1` trap 后会安全注销而不会误杀 shell）；在未设置既有 `WINCH` trap 时初始化会安装空操作 `trap ':' WINCH`，由 `upe signal-ttys` 在发完通知信号后向空闲 Bash 定向发送 `SIGWINCH` 唤醒 Readline，同时通过 `--tty` 备用屏幕保留提示符和已输入一半的命令行缓冲。若用户原本设置了 `WINCH` 处理器，钩子会原样保留；若用户显式忽略了 `WINCH`（`trap '' WINCH`），空闲状态下的自动弹出会被推迟到下一次按键或命令返回时执行。
 
 ### polkit（Niri 或其他图形会话）
 
@@ -137,9 +158,9 @@ timeout_secs = 5
 - `pinentry` 经 Assuan 向外部 pinentry 程序发送密码、确认或消息提示。若字段转义后超出 Assuan 单行长度，完整提示仍可在其他渠道查看。
 - `exec` 从 stdin 接收一行请求 JSON。退出码 0 表示批准，其他退出码表示明确拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动失败或响应无效时，其余渠道仍可处理请求。
 
-serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。serve 和 hook 都会收到 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT` 和 `UPE_POLKIT_ACTION`。环境变量中的 NUL 会替换成 Unicode 替换字符。
+serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。serve 和 hook 都会收到 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT`、`UPE_REQUESTER_EXE`、`UPE_REQUESTER_UNIT` 和 `UPE_POLKIT_ACTION`（对于经代理转发的 systemd 密码请求，`UPE_REQUESTER_*` 反映实际请求者，而非代理本身）。环境变量中的 NUL 会替换成 Unicode 替换字符。
 
-`[hook].on_request` 为已分发的请求异步启动通知脚本，stdin、stdout 和 stderr 均接入 `/dev/null`。它独立于审批继续运行，退出状态仅用于记录失败。超时（默认 5 秒）包括排队和启动耗时，超时或 uped 退出时会清理进程组。最多同时处理 16 个 hook，超过时跳过新的 hook 并尝试记录日志。日志由长度为 32 的队列异步写入，队列满时丢弃新的日志消息。
+若配置中省略 `[hook]`，`uped` 默认运行信号钩子：当以 `/usr/bin/upe` 运行且存在 `/usr/libexec/upe/upe-signal`（仓库内提供于 `scripts/upe-signal`）时执行该脚本，否则直接调用当前可执行文件的 `signal-ttys` 子命令（`upe signal-ttys`）。若自定义 `[hook].on_request` 且仍需通知已登记的 SSH 终端，可在脚本中先执行 `upe signal-ttys`（例如在 `notify-send` 或 `ntfy` 之前）。`[hook].on_request` 为已分发的请求异步启动通知脚本，stdin、stdout 和 stderr 均接入 `/dev/null`。它独立于审批继续运行，退出状态仅用于记录失败。超时（默认 5 秒）包括排队和启动耗时，超时或 uped 退出时会清理进程组。最多同时处理 16 个 hook，超过时跳过新的 hook 并尝试记录日志。日志由长度为 32 的队列异步写入，队列满时丢弃新的日志消息。
 
 从旧配置迁移时，删除 `[[route]]` 和 serve 的 `when` 字段，将 `notify` serve 的命令移入 `[hook].on_request`。
 

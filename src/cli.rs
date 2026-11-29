@@ -1,5 +1,5 @@
-use crate::client;
 use crate::protocol::{Frontend, Kind, Source, Status, Submission, now_ms, printable};
+use crate::{client, prompt, ssh_tty};
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(version, about = "Submit and answer authentication prompts")]
 pub struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -32,6 +32,23 @@ enum Command {
     },
     /// Submit a prompt and wait for the answer.
     Ask(Ask),
+    /// Answer pending prompts in the foreground controlling terminal.
+    Prompt {
+        /// Restore the previous screen when the shell resumes.
+        #[arg(long)]
+        tty: bool,
+    },
+    /// Print the hook for an interactive SSH shell.
+    ShellInit { shell: ssh_tty::Shell },
+    /// Notify the registered SSH shells of a request.
+    SignalTtys,
+    #[command(hide = true)]
+    #[command(name = "_shell-tty")]
+    ShellTty {
+        action: ssh_tty::Action,
+        shell: ssh_tty::Shell,
+        pid: i32,
+    },
 }
 
 #[derive(Args)]
@@ -55,7 +72,11 @@ pub struct DaemonArgs {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+    match cli.command.unwrap_or(Command::Prompt { tty: false }) {
+        Command::Prompt { tty } => prompt::run(tty).await?,
+        Command::ShellInit { shell } => ssh_tty::shell_init(shell)?,
+        Command::SignalTtys => ssh_tty::signal_ttys()?,
+        Command::ShellTty { action, shell, pid } => ssh_tty::shell_tty(action, shell, pid)?,
         Command::List { json } => {
             let snapshot = client::snapshot().await?;
             if json {

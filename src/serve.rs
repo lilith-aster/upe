@@ -342,6 +342,7 @@ impl HookJob {
 
 fn set_request_env(environment: &mut BTreeMap<OsString, OsString>, request: &Request) {
     let submission = &request.submission;
+    let (requester_exe, requester_unit) = request.requester();
     environment.insert("UPE_ID".into(), request.id.to_string().into());
     environment.insert("UPE_KIND".into(), submission.kind.as_str().into());
     environment.insert("UPE_SOURCE".into(), submission.source.as_str().into());
@@ -350,6 +351,8 @@ fn set_request_env(environment: &mut BTreeMap<OsString, OsString>, request: &Req
         ("UPE_DESC", Some(submission.description.as_str())),
         ("UPE_ORIGIN_EXE", request.origin.exe.as_deref()),
         ("UPE_ORIGIN_UNIT", request.origin.unit.as_deref()),
+        ("UPE_REQUESTER_EXE", requester_exe),
+        ("UPE_REQUESTER_UNIT", requester_unit),
         (
             "UPE_POLKIT_ACTION",
             submission.context.polkit_action.as_deref(),

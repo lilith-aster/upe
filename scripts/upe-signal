@@ -1,0 +1,5 @@
+#!/bin/sh
+if command -v upe >/dev/null 2>&1; then
+    exec upe signal-ttys
+fi
+exec /usr/bin/upe signal-ttys
