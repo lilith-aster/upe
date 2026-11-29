@@ -380,6 +380,26 @@ fn late_subscribers_share_pending_requests_and_only_the_first_valid_answer_wins(
 }
 
 #[test]
+fn frontend_commands_work_with_more_than_64_subscriptions() {
+    let daemon = Daemon::start();
+    let subscribers: Vec<_> = (1..=65)
+        .map(|count| {
+            let mut subscriber = frontend(&daemon, serde_json::json!({"subscribe": {}}));
+            let reply = read_reply(&mut subscriber);
+            assert_eq!(reply["snapshot"]["snapshot"]["online_frontends"], count);
+            subscriber
+        })
+        .collect();
+
+    let requester = daemon.ask(&["ask", "--kind", "confirm", "many subscriptions"]);
+    let request = daemon.request("many subscriptions");
+    let id = request["id"].as_str().unwrap();
+    assert!(daemon.run(&["answer", id, "--yes"]).status.success());
+    assert!(requester.wait_with_output().unwrap().status.success());
+    drop(subscribers);
+}
+
+#[test]
 fn all_serves_start_once_without_subscribers_and_first_serve_answer_wins() {
     let dir = tempfile::tempdir().unwrap();
     let events = dir.path().join("serve-events");

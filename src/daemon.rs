@@ -828,7 +828,6 @@ async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
     let daemon = Arc::new(Daemon::new(config)?);
     daemon.start_cache_expiry();
     let requests = Arc::new(Semaphore::new(64));
-    let frontends = Arc::new(Semaphore::new(64));
 
     let result = loop {
         tokio::select! {
@@ -850,13 +849,10 @@ async fn run_with_listeners(sockets: Listeners, config: Config) -> Result<()> {
                     Ok(connection) => connection,
                     Err(error) => break Err(error.into()),
                 };
-                if let Ok(permit) = frontends.clone().try_acquire_owned() {
-                    let daemon = daemon.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let _ = handle_frontend(stream, daemon).await;
-                    });
-                }
+                let daemon = daemon.clone();
+                tokio::spawn(async move {
+                    let _ = handle_frontend(stream, daemon).await;
+                });
             }
             _ = term.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
