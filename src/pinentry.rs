@@ -31,6 +31,7 @@ struct Session {
     ttytype: Option<String>,
     default_prompt: Option<String>,
     timeout_secs: Option<u64>,
+    allow_external_password_cache: bool,
     prompt: Prompt,
 }
 
@@ -53,6 +54,9 @@ impl Session {
         submission.timeout_secs = self.timeout_secs;
         submission.context.clone_from(&self.context);
         submission.context.keyinfo.clone_from(&self.prompt.keyinfo);
+        if kind == Kind::Secret {
+            submission.context.allow_external_password_cache = self.allow_external_password_cache;
+        }
         submission
     }
 
@@ -63,24 +67,16 @@ impl Session {
             "display" => self.context.display = Some(value.to_owned()),
             "ttytype" => self.ttytype = Some(value.to_owned()),
             "default-prompt" => self.default_prompt = Some(unescape(value)),
-            "grab"
-            | "no-grab"
-            | "lc-ctype"
-            | "lc-messages"
-            | "owner"
-            | "allow-external-password-cache"
-            | "default-ok"
-            | "default-cancel"
-            | "default-yes"
-            | "default-no"
-            | "default-notok"
-            | "default-pwmngr"
-            | "default-cf-visi"
-            | "default-tt-visi"
-            | "default-tt-hide"
-            | "default-capshint"
-            | "invisible-char"
-            | "touch-file" => {}
+            "allow-external-password-cache" => match option.split_once('=') {
+                None => self.allow_external_password_cache = true,
+                Some((_, "1" | "true" | "yes")) => self.allow_external_password_cache = true,
+                Some((_, "0" | "false" | "no")) => self.allow_external_password_cache = false,
+                Some(_) => return PARAMETER,
+            },
+            "grab" | "no-grab" | "lc-ctype" | "lc-messages" | "owner" | "default-ok"
+            | "default-cancel" | "default-yes" | "default-no" | "default-notok"
+            | "default-pwmngr" | "default-cf-visi" | "default-tt-visi" | "default-tt-hide"
+            | "default-capshint" | "invisible-char" | "touch-file" => {}
             _ => return UNKNOWN_OPTION,
         }
         OK
@@ -106,14 +102,16 @@ impl Session {
     }
 
     async fn getpin(&mut self) -> Result<&'static [u8]> {
-        let request = self.request(Kind::Secret);
+        let mut request = self.request(Kind::Secret);
         self.prompt.error.clear();
         let repeat = std::mem::take(&mut self.prompt.repeat);
+        if !repeat.is_empty() {
+            request.context.pinentry_repeat = true;
+        }
         let timeout = self.timeout_secs.map(|seconds| {
             Instant::now() + Duration::from_secs(seconds.min(crate::protocol::MAX_TIMEOUT_SECS))
         });
 
-        let mut request = request;
         loop {
             let Ok((Status::Answered, Some(secret))) = client::submit(request.clone()).await else {
                 return Ok(CANCELLED);
@@ -176,6 +174,7 @@ pub async fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ttytype: None,
         default_prompt: None,
         timeout_secs: None,
+        allow_external_password_cache: false,
         prompt: Prompt::default(),
     };
     while let Some(arg) = args.next() {
@@ -339,4 +338,73 @@ fn write_data(bytes: &[u8]) -> Result<()> {
         line.zeroize();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_external_password_cache_option_survives_reset_and_only_applies_to_secrets() {
+        let mut session = Session {
+            context: ContextHint::default(),
+            ttytype: None,
+            default_prompt: None,
+            timeout_secs: None,
+            allow_external_password_cache: false,
+            prompt: Prompt::default(),
+        };
+        assert!(
+            !session
+                .request(Kind::Secret)
+                .context
+                .allow_external_password_cache
+        );
+
+        assert_eq!(
+            session.option("allow-external-password-cache=invalid"),
+            PARAMETER
+        );
+        assert!(!session.allow_external_password_cache);
+
+        assert_eq!(session.option("allow-external-password-cache"), OK);
+        assert!(
+            session
+                .request(Kind::Secret)
+                .context
+                .allow_external_password_cache
+        );
+        assert!(
+            !session
+                .request(Kind::Confirm)
+                .context
+                .allow_external_password_cache
+        );
+
+        // RESET clears per-prompt metadata while preserving session OPTIONs.
+        session.prompt.keyinfo = Some("n/0123456789abcdef0123456789abcdef01234567".to_owned());
+        session.prompt = Prompt::default();
+        assert!(
+            session
+                .request(Kind::Secret)
+                .context
+                .allow_external_password_cache
+        );
+        assert!(session.request(Kind::Secret).context.keyinfo.is_none());
+
+        assert_eq!(session.option("allow-external-password-cache=0"), OK);
+        assert!(
+            !session
+                .request(Kind::Secret)
+                .context
+                .allow_external_password_cache
+        );
+        assert_eq!(session.option("allow-external-password-cache=1"), OK);
+        assert!(
+            session
+                .request(Kind::Secret)
+                .context
+                .allow_external_password_cache
+        );
+    }
 }

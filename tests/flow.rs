@@ -1407,3 +1407,827 @@ esac
     let _agent = ChildGuard(daemon.command().arg("ask-password-agent").spawn().unwrap());
     assert_eq!(query.receive(), b"+systemd-pass");
 }
+
+fn send_pinentry_session(
+    daemon: &Daemon,
+    script: &[u8],
+    expected_prompt: Option<&str>,
+    before_action: impl FnOnce(),
+    action: Option<Result<&[u8], ()>>,
+) -> String {
+    let mut child = daemon
+        .command()
+        .arg("pinentry")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(script).unwrap();
+    drop(input);
+    if let (Some(prompt), Some(act)) = (expected_prompt, action) {
+        let request = daemon.request(prompt);
+        before_action();
+        let id = request["id"].as_str().unwrap();
+        match act {
+            Ok(secret) => assert!(daemon.answer(id, secret).status.success()),
+            Err(()) => assert!(daemon.run(&["deny", id]).status.success()),
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn pinentry_cache_honors_permission_keygrip_setrepeat_seterror_and_skips_serves_and_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let serve_events = dir.path().join("serve-events");
+    let hook_events = dir.path().join("hook-events");
+    let config = format!(
+        r#"
+[[cache]]
+match = {{ source = "pinentry" }}
+key = ["source", "gpg.keygrip"]
+ttl_secs = 60
+max_uses = 2
+
+[serve.slow]
+mode = "exec"
+command = ["sh", "-c", 'printf "serve\n" >> "$1"; sleep 5', "sh", "{}"]
+
+[hook]
+on_request = ["sh", "-c", 'printf "hook\n" >> "$1"', "sh", "{}"]
+"#,
+        serve_events.display(),
+        hook_events.display(),
+    );
+    let daemon = Daemon::with_config(dir, Some(&config));
+    let upper = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let lower = "0123456789abcdef0123456789abcdef01234567";
+    let wait_dispatch = |count: usize| {
+        wait_until("hook/serve did not start on cache miss", || {
+            std::fs::read_to_string(&serve_events).is_ok_and(|s| s.lines().count() == count)
+                && std::fs::read_to_string(&hook_events).is_ok_and(|s| s.lines().count() == count)
+        });
+    };
+
+    // 1. Missing OPTION allow-external-password-cache must neither store nor reuse.
+    let out = send_pinentry_session(
+        &daemon,
+        format!("SETKEYINFO n/{upper}\nSETPROMPT Pin:\nGETPIN\nBYE\n").as_bytes(),
+        Some("Pin:"),
+        || wait_dispatch(1),
+        Some(Ok(b"no-perm-secret\n")),
+    );
+    assert!(out.contains("D no-perm-secret\nOK\n"));
+
+    // 2. With permission now set, prior unpermitted answer was not stored -> still misses.
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{upper}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Pin:"),
+        || wait_dispatch(2),
+        Some(Ok(b"gpg-cached-secret\n")),
+    );
+    assert!(out.contains("D gpg-cached-secret\nOK\n"));
+
+    // 3. Another session lacking allow-external-password-cache cannot reuse the cached entry.
+    let out = send_pinentry_session(
+        &daemon,
+        format!("SETKEYINFO n/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n").as_bytes(),
+        Some("Pin:"),
+        || wait_dispatch(3),
+        Some(Err(())),
+    );
+    assert!(out.contains("ERR 83886179"));
+
+    // 4. Case-normalized keygrip hits BEFORE serve/hook/publish and records channel=cache.
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETDESC Different op\nSETKEYINFO n/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        None,
+        || {},
+        None,
+    );
+    assert!(out.contains("D gpg-cached-secret\nOK\n"));
+    assert_eq!(
+        std::fs::read_to_string(&serve_events)
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hook_events)
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    let state: Value = serde_json::from_slice(&daemon.run(&["state", "--json"]).stdout).unwrap();
+    assert_eq!(state["history"][0]["channel"], "cache");
+    assert!(
+        !String::from_utf8_lossy(&daemon.run(&["state", "--json"]).stdout)
+            .contains("gpg-cached-secret")
+    );
+
+    // 5. `s/` keygrip stays isolated from `n/` keygrip, and malformed keygrip bypasses cache.
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO s/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Pin:"),
+        || {},
+        Some(Err(())),
+    );
+    assert!(out.contains("ERR 83886179"));
+    let out = send_pinentry_session(
+        &daemon,
+        b"OPTION allow-external-password-cache\nSETKEYINFO n/short\nSETPROMPT Pin:\nGETPIN\nBYE\n",
+        Some("Pin:"),
+        || {},
+        Some(Err(())),
+    );
+    assert!(out.contains("ERR 83886179"));
+
+    // 6. SETREPEAT bypasses cache for both prompts and does not overwrite existing cached entry.
+    let mut repeat_child = daemon
+        .command()
+        .arg("pinentry")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    repeat_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(
+                "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETREPEAT Confirm:\nSETPROMPT NewPin:\nGETPIN\nBYE\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let req1 = daemon.request("NewPin:");
+    assert!(
+        daemon
+            .answer(req1["id"].as_str().unwrap(), b"repeat-pw\n")
+            .status
+            .success()
+    );
+    let req2 = daemon.request("Confirm:");
+    assert!(
+        daemon
+            .answer(req2["id"].as_str().unwrap(), b"repeat-pw\n")
+            .status
+            .success()
+    );
+    let repeat_out = String::from_utf8(repeat_child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(repeat_out.contains("S PIN_REPEATED\nD repeat-pw\nOK\n"));
+
+    // 7. Second hit succeeds (proving SETREPEAT left original entry untouched) and exhausts max_uses=2.
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        None,
+        || {},
+        None,
+    );
+    assert!(out.contains("D gpg-cached-secret\nOK\n"));
+
+    // 8. Exhausted entry misses; store "gpg-second".
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Pin:"),
+        || {},
+        Some(Ok(b"gpg-second\n")),
+    );
+    assert!(out.contains("D gpg-second\nOK\n"));
+
+    // 9. SETERROR invalidates cached entry and bypasses cache, even when denied,
+    //    and a valid retry answer replaces the invalidated entry cleanly.
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETERROR Bad passphrase\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Pin:"),
+        || {},
+        Some(Err(())),
+    );
+    assert!(out.contains("ERR 83886179"));
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Pin:"),
+        || {},
+        Some(Ok(b"gpg-third\n")),
+    );
+    assert!(out.contains("D gpg-third\nOK\n"));
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETERROR Bad passphrase\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Pin:"),
+        || {},
+        Some(Ok(b"gpg-fourth\n")),
+    );
+    assert!(out.contains("D gpg-fourth\nOK\n"));
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        None,
+        || {},
+        None,
+    );
+    assert!(out.contains("D gpg-fourth\nOK\n"));
+
+    // 10. CONFIRM and MESSAGE never cache.
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETDESC Confirm op\nCONFIRM\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Confirm request"),
+        || {},
+        Some(Err(())),
+    );
+    assert!(out.contains("ERR 83886194"));
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETDESC Notice op\nMESSAGE\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Acknowledge message"),
+        || {},
+        Some(Err(())),
+    );
+    assert!(out.contains("ERR 83886179"));
+
+    // 11. `upe cache clear` clears cached entry.
+    assert!(daemon.run(&["cache", "clear"]).status.success());
+    let out = send_pinentry_session(
+        &daemon,
+        format!(
+            "OPTION allow-external-password-cache\nSETKEYINFO n/{lower}\nSETPROMPT Pin:\nGETPIN\nBYE\n"
+        )
+        .as_bytes(),
+        Some("Pin:"),
+        || {},
+        Some(Err(())),
+    );
+    assert!(out.contains("ERR 83886179"));
+}
+
+#[test]
+fn cache_and_audit_are_disabled_by_default() {
+    let daemon = Daemon::start();
+    let first = daemon.ask(&["ask", "opt-in check"]);
+    let r1 = daemon.request("opt-in check");
+    assert!(
+        daemon
+            .answer(r1["id"].as_str().unwrap(), b"not-cached\n")
+            .status
+            .success()
+    );
+    assert_eq!(first.wait_with_output().unwrap().stdout, b"not-cached\n");
+
+    let second = daemon.ask(&["ask", "--timeout", "1", "opt-in check"]);
+    let r2 = daemon.request("opt-in check");
+    assert!(
+        daemon
+            .run(&["deny", r2["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!second.wait_with_output().unwrap().status.success());
+    assert!(daemon.run(&["cache", "clear"]).status.success());
+    assert!(!daemon.dir.path().join("state").exists());
+}
+
+#[test]
+fn cache_ttl_expiry_and_clear_cgroup_authorization() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[[cache]]
+match = { source = "cli" }
+key = ["source", "prompt"]
+ttl_secs = 1
+max_uses = 5
+"#,
+        ),
+    );
+    let requester = daemon.ask(&["ask", "ttl prompt"]);
+    let req = daemon.request("ttl prompt");
+    assert!(
+        daemon
+            .answer(req["id"].as_str().unwrap(), b"ttl-secret\n")
+            .status
+            .success()
+    );
+    let out = requester.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"ttl-secret\n");
+
+    // Immediate hit within TTL.
+    let hit = daemon.run(&["ask", "--timeout", "1", "ttl prompt"]);
+    assert!(hit.status.success());
+    assert_eq!(hit.stdout, b"ttl-secret\n");
+
+    // Wait past TTL and confirm entry expired and was wiped.
+    thread::sleep(Duration::from_millis(1200));
+    let miss = daemon.ask(&["ask", "--timeout", "1", "ttl prompt"]);
+    let req2 = daemon.request("ttl prompt");
+    assert!(
+        daemon
+            .run(&["deny", req2["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!miss.wait_with_output().unwrap().status.success());
+
+    // Frontend cgroup denial also blocks `upe cache clear`.
+    use std::os::unix::fs::PermissionsExt;
+    let denied_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(denied_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg_dir = denied_dir.path().join("config/upe");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "[frontend]\nallow_cgroups = [\"/**\"]\ndeny_cgroups = [\"/**\"]\n\n[[cache]]\nmatch = { source = \"cli\" }\nkey = [\"source\", \"prompt\"]\nttl_secs = 60\nmax_uses = 5\n",
+    )
+    .unwrap();
+    let child = Daemon::command_at(denied_dir.path().into())
+        .args(["uped"])
+        .spawn()
+        .unwrap();
+    wait_until("denied daemon did not create frontend socket", || {
+        denied_dir.path().join("upe/frontend.sock").exists()
+    });
+    let denied = Daemon {
+        dir: denied_dir,
+        child,
+    };
+    let clear = denied.run(&["cache", "clear"]);
+    assert!(!clear.status.success());
+    assert!(String::from_utf8_lossy(&clear.stderr).contains("cgroup"));
+}
+
+#[test]
+fn cache_polkit_partitions_identity_prompt_and_invalidates_on_error_text() {
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[[cache]]
+match = { source = "polkit", polkit_action = "org.example.*" }
+key = ["source", "polkit_action"]
+ttl_secs = 60
+max_uses = 5
+"#,
+        ),
+    );
+
+    let submit_polkit = |title: &str, prompt: &str, error: &str| {
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(daemon.dir.path().join("upe/request.sock"))
+                .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let frame = serde_json::json!({
+            "version": 1,
+            "body": {
+                "kind": "secret",
+                "source": "polkit",
+                "prompt": prompt,
+                "description": "Manage service",
+                "title": title,
+                "error": error,
+                "context": { "polkit_action": "org.example.manage" }
+            }
+        });
+        writeln!(stream, "{frame}").unwrap();
+        stream
+    };
+
+    // Populate alice / Password:
+    let s1 = submit_polkit("Authentication as alice", "Password:", "");
+    let r1 = daemon.request("Password:");
+    assert!(
+        daemon
+            .answer(r1["id"].as_str().unwrap(), b"alice-pw\n")
+            .status
+            .success()
+    );
+    let rep1 = read_reply(&mut BufReader::new(s1));
+    assert_eq!(rep1["outcome"]["status"], "answered");
+
+    // Same identity & prompt hits cache.
+    let s_hit = submit_polkit("Authentication as alice", "Password:", "");
+    let rep_hit = read_reply(&mut BufReader::new(s_hit));
+    assert_eq!(rep_hit["outcome"]["status"], "answered");
+    let got: Vec<u8> = rep_hit["outcome"]["secret"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u8)
+        .collect();
+    assert_eq!(got, b"alice-pw");
+
+    // Different PAM prompt (e.g. OTP Code 2:) does NOT hit Password: entry.
+    let s_otp = submit_polkit("Authentication as alice", "Code 2:", "");
+    let r_otp = daemon.request("Code 2:");
+    assert!(
+        daemon
+            .run(&["deny", r_otp["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(
+        read_reply(&mut BufReader::new(s_otp))["outcome"]["status"],
+        "denied"
+    );
+
+    // Different authentication identity (bob) does NOT hit alice's entry.
+    let s_bob = submit_polkit("Authentication as bob", "Password:", "");
+    let r_bob = daemon.request("Password:");
+    assert!(
+        daemon
+            .run(&["deny", r_bob["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(
+        read_reply(&mut BufReader::new(s_bob))["outcome"]["status"],
+        "denied"
+    );
+
+    // Protocol error text invalidates alice's entry and bypasses cache.
+    let s_err = submit_polkit(
+        "Authentication as alice",
+        "Password:",
+        "Authentication failure",
+    );
+    let r_err = daemon.request("Password:");
+    assert!(
+        daemon
+            .run(&["deny", r_err["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(
+        read_reply(&mut BufReader::new(s_err))["outcome"]["status"],
+        "denied"
+    );
+
+    let s_after = submit_polkit("Authentication as alice", "Password:", "");
+    let r_after = daemon.request("Password:");
+    assert!(
+        daemon
+            .run(&["deny", r_after["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(
+        read_reply(&mut BufReader::new(s_after))["outcome"]["status"],
+        "denied"
+    );
+}
+
+#[test]
+fn cache_normal_rules_partition_by_immediate_caller_and_isolate_ordered_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = r#"
+[[cache]]
+match = { source = "askpass" }
+key = ["source", "prompt"]
+ttl_secs = 60
+max_uses = 5
+
+[[cache]]
+match = { source = "cli" }
+key = ["source", "prompt"]
+ttl_secs = 60
+max_uses = 1
+
+[[cache]]
+match = { source = "cli" }
+key = ["source", "prompt"]
+ttl_secs = 60
+max_uses = 5
+"#;
+    let daemon = Daemon::with_config(dir, Some(config));
+    let link = daemon.dir.path().join("upe-askpass");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_upe"), &link).unwrap();
+
+    // Populate askpass cache via `sh` as immediate caller (disable implicit exec).
+    let child = Command::new("sh")
+        .args(["-c", r#""$1" "$2"; rc=$?; exit "$rc""#, "sh"])
+        .arg(&link)
+        .arg("shared-prompt")
+        .env("XDG_RUNTIME_DIR", daemon.dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = daemon.request("shared-prompt");
+    assert!(
+        daemon
+            .answer(req["id"].as_str().unwrap(), b"sh-caller-pw\n")
+            .status
+            .success()
+    );
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"sh-caller-pw\n");
+
+    // Same immediate caller (`sh`) hits cache.
+    let hit = Command::new("sh")
+        .args(["-c", r#""$1" "$2"; rc=$?; exit "$rc""#, "sh"])
+        .arg(&link)
+        .arg("shared-prompt")
+        .env("XDG_RUNTIME_DIR", daemon.dir.path())
+        .output()
+        .unwrap();
+    assert!(hit.status.success());
+    assert_eq!(hit.stdout, b"sh-caller-pw\n");
+
+    // Direct call from test binary has different immediate caller -> misses!
+    let other_caller = Command::new(&link)
+        .arg("shared-prompt")
+        .env("XDG_RUNTIME_DIR", daemon.dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req_direct = daemon.request("shared-prompt");
+    assert!(
+        daemon
+            .run(&["deny", req_direct["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!other_caller.wait_with_output().unwrap().status.success());
+
+    // CLI matches first CLI rule (max_uses = 1, not the second CLI rule's max_uses = 5).
+    let cli_req = daemon.ask(&["ask", "ordered-cli"]);
+    let r_cli = daemon.request("ordered-cli");
+    assert!(
+        daemon
+            .answer(r_cli["id"].as_str().unwrap(), b"cli-pw\n")
+            .status
+            .success()
+    );
+    assert_eq!(cli_req.wait_with_output().unwrap().stdout, b"cli-pw\n");
+    assert_eq!(daemon.run(&["ask", "ordered-cli"]).stdout, b"cli-pw\n");
+    let cli_miss = daemon.ask(&["ask", "--timeout", "1", "ordered-cli"]);
+    let r_miss = daemon.request("ordered-cli");
+    assert!(
+        daemon
+            .run(&["deny", r_miss["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!cli_miss.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn cache_sets_dumpable_and_vmlck_and_disables_cleanly_when_memlock_is_too_low() {
+    // 1. Enabled cache sets PR_SET_DUMPABLE=0 and locks >= 512 kB.
+    let daemon = Daemon::with_config(
+        tempfile::tempdir().unwrap(),
+        Some(
+            r#"
+[[cache]]
+match = { source = "pinentry" }
+key = ["source", "gpg.keygrip"]
+ttl_secs = 60
+max_uses = 5
+"#,
+        ),
+    );
+    let pid = daemon.child.id();
+    let maps_err = std::fs::File::open(format!("/proc/{pid}/maps")).unwrap_err();
+    assert_eq!(maps_err.kind(), std::io::ErrorKind::PermissionDenied);
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let vmlck_kb: usize = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmLck:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    assert!(vmlck_kb >= 512, "expected >= 512 kB VmLck, got {vmlck_kb}");
+
+    // 2. Low RLIMIT_MEMLOCK disables cache cleanly without falling back to unlocked memory.
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stderr = dir.path().join("uped-stderr");
+    let stderr_file = std::fs::File::create(&stderr).unwrap();
+    let low_memlock_daemon = Daemon::with_config_and_command(
+        dir,
+        Some(
+            r#"
+[[cache]]
+match = { source = "cli" }
+key = ["source", "prompt"]
+ttl_secs = 60
+max_uses = 5
+"#,
+        ),
+        move |command| {
+            command.stderr(stderr_file);
+            // SAFETY: setrlimit is async-signal-safe and caps only the child daemon's RLIMIT_MEMLOCK.
+            unsafe {
+                command.pre_exec(|| {
+                    let limit = libc::rlimit {
+                        rlim_cur: 4096,
+                        rlim_max: 4096,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        },
+    );
+    let log = std::fs::read_to_string(&stderr).unwrap();
+    assert!(
+        log.contains("password cache disabled"),
+        "unexpected stderr: {log}"
+    );
+    let low_status =
+        std::fs::read_to_string(format!("/proc/{}/status", low_memlock_daemon.child.id())).unwrap();
+    let low_vmlck_kb: usize = low_status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmLck:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    assert_eq!(low_vmlck_kb, 0);
+
+    // Normal dispatch still works, and secrets are never cached in unlocked memory.
+    let first = low_memlock_daemon.ask(&["ask", "fallback-check"]);
+    let r1 = low_memlock_daemon.request("fallback-check");
+    assert!(
+        low_memlock_daemon
+            .answer(r1["id"].as_str().unwrap(), b"no-unlocked-cache\n")
+            .status
+            .success()
+    );
+    assert_eq!(
+        first.wait_with_output().unwrap().stdout,
+        b"no-unlocked-cache\n"
+    );
+
+    let second = low_memlock_daemon.ask(&["ask", "--timeout", "1", "fallback-check"]);
+    let r2 = low_memlock_daemon.request("fallback-check");
+    assert!(
+        low_memlock_daemon
+            .run(&["deny", r2["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!second.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn audit_log_expands_tilde_records_minimal_jsonl_without_secrets_and_flushes_on_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let config = r#"
+[daemon]
+audit_log = "~/state/upe/audit.jsonl"
+
+[[cache]]
+match = { source = "cli" }
+key = ["source", "prompt"]
+ttl_secs = 60
+max_uses = 5
+"#;
+    let mut daemon = Daemon::with_config_and_command(dir, Some(config), |command| {
+        command.env("HOME", &home);
+    });
+
+    // 1. Answered via CLI
+    let ask1 = daemon.ask(&["ask", "sensitive-prompt-text"]);
+    let r1 = daemon.request("sensitive-prompt-text");
+    assert!(
+        daemon
+            .answer(r1["id"].as_str().unwrap(), b"super-secret-dummy-value\n")
+            .status
+            .success()
+    );
+    assert_eq!(
+        ask1.wait_with_output().unwrap().stdout,
+        b"super-secret-dummy-value\n"
+    );
+
+    // 2. Answered via cache
+    let ask2 = daemon.run(&["ask", "sensitive-prompt-text"]);
+    assert!(ask2.status.success());
+    assert_eq!(ask2.stdout, b"super-secret-dummy-value\n");
+
+    // 3. Denied via CLI
+    let ask3 = daemon.ask(&["ask", "--kind", "confirm", "audit-deny"]);
+    let r3 = daemon.request("audit-deny");
+    assert!(
+        daemon
+            .run(&["deny", r3["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(!ask3.wait_with_output().unwrap().status.success());
+
+    // 4. Expired
+    let ask4 = daemon.ask(&["ask", "--timeout", "1", "audit-expire"]);
+    daemon.request("audit-expire");
+    assert!(!ask4.wait_with_output().unwrap().status.success());
+
+    // 5. Cancelled on disconnect
+    let mut ask5 = daemon.ask(&["ask", "audit-cancel"]);
+    let r5 = daemon.request("audit-cancel");
+    ask5.kill().unwrap();
+    ask5.wait().unwrap();
+    wait_for_history(&daemon, r5["id"].as_str().unwrap(), "cancelled");
+
+    stop_daemon(&mut daemon);
+
+    let audit_path = home.join("state/upe/audit.jsonl");
+    assert!(audit_path.is_file());
+    assert_eq!(
+        std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(!raw.contains("super-secret-dummy-value"));
+    assert!(!raw.contains("sensitive-prompt-text"));
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    for entry in &lines {
+        let keys: std::collections::BTreeSet<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from(["id", "source", "result", "channel"])
+        );
+    }
+    assert_eq!(
+        (&lines[0]["result"], &lines[0]["channel"]),
+        (&Value::from("answered"), &Value::from("cli"))
+    );
+    assert_eq!(
+        (&lines[1]["result"], &lines[1]["channel"]),
+        (&Value::from("answered"), &Value::from("cache"))
+    );
+    assert_eq!(
+        (&lines[2]["result"], &lines[2]["channel"]),
+        (&Value::from("denied"), &Value::from("cli"))
+    );
+    assert_eq!(
+        (&lines[3]["result"], &lines[3]["channel"]),
+        (&Value::from("expired"), &Value::Null)
+    );
+    assert_eq!(
+        (&lines[4]["result"], &lines[4]["channel"]),
+        (&Value::from("cancelled"), &Value::Null)
+    );
+}

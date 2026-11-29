@@ -166,6 +166,27 @@ serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 
 
 ## 前端准入
 
-套接字使用内核凭据校验 UID。配置 `allow_cgroups` 后，前端还须匹配至少一项，且 `deny_cgroups` 优先于允许列表。以 `/` 开头的 glob 匹配完整的 cgroup 路径，其他 glob 匹配任一层组件。匹配来自内核报告的连接进程 cgroup，适用于 TUI、`list`、`state`、`answer` 和 `deny`。同 UID 进程可能把自己移入已允许的 scope。让 agent 在看不到 `$XDG_RUNTIME_DIR/upe/` 的沙箱内运行，可阻止它直接访问前端。
+套接字使用内核凭据校验 UID。配置 `allow_cgroups` 后，前端还须匹配至少一项，且 `deny_cgroups` 优先于允许列表。以 `/` 开头的 glob 匹配完整的 cgroup 路径，其他 glob 匹配任一层组件。匹配来自内核报告的连接进程 cgroup，适用于 TUI、`list`、`state`、`answer`、`deny` 和 `cache clear`。同 UID 进程可能把自己移入已允许的 scope。让 agent 在看不到 `$XDG_RUNTIME_DIR/upe/` 的沙箱内运行，可阻止它直接访问前端。
 
-请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道。`[daemon].audit_log` 为后续审计功能保留。
+请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道；配置 `[daemon].audit_log` 后，可另行写入最小化的 JSONL 审计日志。
+
+## 密码缓存与审计日志
+
+密码缓存默认关闭，仅在 `config.toml` 配置 `[[cache]]` 规则时按顺序首次匹配 `secret` 请求（`confirm` 和 `message` 永不缓存）。命中缓存在分发 `serve`、前端和 `[hook]` 之前直接返回，并在历史与审计日志中将 `channel` 记为 `cache`；执行 `upe cache clear`（受相同 UID 与前端 cgroup 准入限制）可立即清空缓存。
+
+```toml
+[daemon]
+max_pending_secs = 1800
+audit_log = "~/.local/state/upe/audit.jsonl"
+
+[[cache]]
+match = { source = "pinentry" }
+key = ["source", "gpg.keygrip"]
+ttl_secs = 600
+max_uses = 20
+```
+
+- **规则与键隔离**：`match` 支持 `source`、`kind`、`polkit_action` 和 `unit`（后两项支持 glob）；每条规则彼此隔离，任一 `key` 字段缺失或无效时直接跳过缓存。GnuPG pinentry 必须显式发送 `OPTION allow-external-password-cache`，只接受 `SETKEYINFO` 中 `n/` 或 `s/` 开头的 40 位十六进制 keygrip（规范化大小写并区分 `n/`、`s/` 与来源），并跳过 `SETREPEAT` 事务的两个提示。polkit 额外区分认证身份（`title`）与具体 PAM 提示。普通规则还会按内核观测到的请求者可执行文件、直接调用者与来源进行隔离。
+- **失效与生命周期**：收到协议错误提示（如 pinentry 的 `SETERROR` 或 polkit 的错误消息）时立即擦除匹配缓存并在该次请求跳过缓存命中；到达 `ttl_secs` 时由后台定时器主动擦除，用满 `max_uses` 或执行 `upe cache clear` 时也会立即清零。仅在成功把答复写回请求方后才存入缓存，并阻止在清空、重试或守护进程关闭期间重插。
+- **锁定内存与防转储**：启用缓存时，`uped` 设置 `PR_SET_DUMPABLE=0`，将缓存密文存放在独立预分配的页对齐匿名 `mmap` 区域（上限 64 条 × 8 KiB = 512 KiB），标记 `MADV_DONTDUMP` 与 `MADV_DONTFORK` 并以 `mlock` 锁定；条目失效、清空、退出与 `munlock` 前均执行易失清零。`systemd/uped.service` 配置了 `LimitMEMLOCK=1M` 与 `LimitCORE=0`。若锁定内存初始化失败（例如 `RLIMIT_MEMLOCK` 过低），`uped` 会输出不含密文的诊断日志并停用缓存，不退回未锁定内存，常规请求分发不受影响。
+- **可选审计日志**：未配置 `[daemon].audit_log` 时不写文件；配置后支持以 `~/` 展开 `$HOME`（须为绝对路径或 `~/...` 且不能指向符号链接）。每条完成请求仅记录 `id`、`source`、`result` 和 `channel` 四个字段（绝不含密码、提示或敏感上下文），通过有界通道交由独立线程异步写入并在退出时刷盘，不阻塞 `uped` 事件循环。

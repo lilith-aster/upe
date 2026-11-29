@@ -80,6 +80,11 @@ pub enum Channel {
     Tui,
     Prompt,
     Serve,
+    Cache,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -95,6 +100,10 @@ pub struct ContextHint {
     pub ask_password: Option<AskPasswordHint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub polkit_details: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_external_password_cache: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinentry_repeat: bool,
 }
 
 impl ContextHint {
@@ -108,6 +117,8 @@ impl ContextHint {
             polkit_action: None,
             ask_password: None,
             polkit_details: BTreeMap::new(),
+            allow_external_password_cache: false,
+            pinentry_repeat: false,
         }
     }
 }
@@ -203,6 +214,12 @@ impl Submission {
                 "ask-password metadata requires an ask-password source"
             );
         }
+        if context.allow_external_password_cache || context.pinentry_repeat {
+            ensure!(
+                self.source == Source::Pinentry,
+                "pinentry cache metadata requires a pinentry source"
+            );
+        }
         Ok(())
     }
 }
@@ -238,15 +255,27 @@ pub struct Request {
 
 impl Request {
     pub fn requester(&self) -> (Option<&str>, Option<&str>) {
-        if let Some(hint) = &self.submission.context.ask_password {
-            (hint.exe.as_deref(), hint.unit.as_deref())
-        } else {
-            (self.origin.exe.as_deref(), self.origin.unit.as_deref())
-        }
+        (self.requester_exe(), self.requester_unit())
     }
 
     pub fn short_id(&self) -> String {
         short_id(self.id)
+    }
+
+    pub fn requester_unit(&self) -> Option<&str> {
+        if let Some(hint) = &self.submission.context.ask_password {
+            hint.unit.as_deref()
+        } else {
+            self.origin.unit.as_deref()
+        }
+    }
+
+    pub fn requester_exe(&self) -> Option<&str> {
+        if let Some(hint) = &self.submission.context.ask_password {
+            hint.exe.as_deref()
+        } else {
+            self.origin.exe.as_deref()
+        }
     }
 }
 
@@ -284,6 +313,7 @@ pub enum Frontend {
     TuiDeny { id: String },
     PromptAnswer { id: String, secret: Option<Secret> },
     PromptDeny { id: String },
+    CacheClear,
 }
 
 #[derive(Serialize, Deserialize)]

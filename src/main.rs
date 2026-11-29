@@ -1,5 +1,7 @@
 mod ask_password;
 mod askpass;
+mod audit;
+mod cache;
 mod cli;
 mod client;
 mod config;
