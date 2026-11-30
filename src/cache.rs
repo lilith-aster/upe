@@ -652,11 +652,25 @@ mod tests {
         let mut store = CacheStore::new().unwrap();
         let (start, end) = store.arena_address_range();
         let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-        let header_prefix = format!("{start:x}-{end:x} ");
         let lines: Vec<_> = smaps.lines().collect();
-        let idx = lines
+        // Tests run in parallel, and the kernel merges the arena with an
+        // adjacent arena of another store that has the same flags, so look
+        // for the mapping that contains it rather than one that equals it.
+        let vma_range = |line: &str| {
+            let (low, high) = line.split_whitespace().next()?.split_once('-')?;
+            Some((
+                usize::from_str_radix(low, 16).ok()?,
+                usize::from_str_radix(high, 16).ok()?,
+            ))
+        };
+        let (idx, (vma_start, vma_end)) = lines
             .iter()
-            .position(|line| line.starts_with(&header_prefix))
+            .enumerate()
+            .find_map(|(idx, line)| {
+                vma_range(line)
+                    .filter(|&(low, high)| low <= start && end <= high)
+                    .map(|range| (idx, range))
+            })
             .expect("missing cache arena in /proc/self/smaps");
         let block = lines[idx..]
             .iter()
@@ -674,7 +688,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert_eq!(locked_kb * 1024, end - start);
+        assert_eq!(locked_kb * 1024, vma_end - vma_start);
         let flags_line = block
             .iter()
             .find(|line| line.starts_with("VmFlags:"))
