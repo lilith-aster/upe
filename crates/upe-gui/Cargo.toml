@@ -1,0 +1,26 @@
+[package]
+name = "upe-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "GTK 4 frontend for the upe authentication prompt broker"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "upe-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+clap = { version = "4.5", features = ["derive"] }
+gettext-rs = { version = "0.9", features = ["gettext-system"] }
+gtk = { version = "0.11", package = "gtk4", features = ["v4_20"] }
+gtk4-layer-shell = "0.9"
+rustix = { version = "1", features = ["stdio"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+upe-ipc = { path = "../upe-ipc" }
+uuid = "1"
+zeroize = "1"

@@ -327,6 +327,48 @@ fn frontend(daemon: &Daemon, body: Value) -> BufReader<std::os::unix::net::UnixS
 }
 
 #[test]
+fn gui_answers_and_denials_are_recorded_on_the_gui_channel() {
+    let daemon = Daemon::start();
+    let answered = daemon.ask(&["ask", "gui secret"]);
+    let id = daemon.request("gui secret")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reply = read_reply(&mut frontend(
+        &daemon,
+        serde_json::json!({"gui_answer":{"id":id,"secret":b"gui-dummy"}}),
+    ));
+    assert_eq!(reply, "ack");
+    let output = answered.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"gui-dummy\n");
+
+    let denied = daemon.ask(&["ask", "--kind", "confirm", "gui confirm"]);
+    let denied_id = daemon.request("gui confirm")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reply = read_reply(&mut frontend(
+        &daemon,
+        serde_json::json!({"gui_deny":{"id":denied_id}}),
+    ));
+    assert_eq!(reply, "ack");
+    assert!(!denied.wait_with_output().unwrap().status.success());
+
+    let output = daemon.run(&["state", "--json"]);
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let history = state["history"].as_array().unwrap();
+    for (expected_id, status) in [(&id, "answered"), (&denied_id, "denied")] {
+        let entry = history
+            .iter()
+            .find(|entry| entry["id"] == expected_id.as_str())
+            .unwrap();
+        assert_eq!(entry["status"], status);
+        assert_eq!(entry["channel"], "gui");
+    }
+}
+
+#[test]
 fn late_subscribers_share_pending_requests_and_only_the_first_valid_answer_wins() {
     let daemon = Daemon::start();
     let requester = daemon.ask(&["ask", "broadcast secret"]);
@@ -537,6 +579,38 @@ command = ["/nonexistent/upe-test-binary"]
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("expired"));
     wait_for_history(&daemon, request["id"].as_str().unwrap(), "expired");
+}
+
+#[test]
+fn exec_dismiss_status_leaves_the_request_to_other_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("dismissed");
+    let config = format!(
+        r#"
+[serve.dismiss]
+mode = "exec"
+command = ["sh", "-c", 'printf "dismissed\n" >> "$1"; exit 75', "sh", "{}"]
+"#,
+        events.display(),
+    );
+    let daemon = Daemon::with_config(dir, Some(&config));
+    let requester = daemon.ask(&["ask", "--timeout", "4", "dismissed by serve"]);
+    let request = daemon.request("dismissed by serve");
+    let id = request["id"].as_str().unwrap();
+    wait_until("dismissing serve did not run", || {
+        std::fs::read_to_string(&events).is_ok_and(|events| events == "dismissed\n")
+    });
+    // Give uped time to act on the exit status before checking it did nothing.
+    thread::sleep(Duration::from_millis(200));
+    let output = daemon.run(&["state", "--json"]);
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["pending"][0]["id"], id);
+
+    assert!(daemon.answer(id, b"after-dismiss").status.success());
+    let output = requester.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"after-dismiss\n");
+    wait_for_history(&daemon, id, "answered");
 }
 
 #[test]

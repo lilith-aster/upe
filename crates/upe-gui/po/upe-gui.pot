@@ -1,0 +1,288 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) YEAR THE PACKAGE'S COPYRIGHT HOLDER
+# This file is distributed under the same license as the upe-gui package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, YEAR.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: upe-gui 0.1.0\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-11-30 16:02+0800\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Language: \n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\n"
+
+#: crates/upe-gui/src/card.rs:192
+msgid "Close and leave the request to other frontends"
+msgstr ""
+
+#: crates/upe-gui/src/card.rs:231
+msgid "More details"
+msgstr ""
+
+#: crates/upe-gui/src/card.rs:242
+msgid "Password"
+msgstr ""
+
+#: crates/upe-gui/src/card.rs:250
+msgid "Type here"
+msgstr ""
+
+#: crates/upe-gui/src/card.rs:275
+msgid "Deny"
+msgstr ""
+
+#: crates/upe-gui/src/card.rs:277
+msgid "Submit"
+msgstr ""
+
+#: crates/upe-gui/src/card.rs:278
+msgid "Approve"
+msgstr ""
+
+#: crates/upe-gui/src/card.rs:279
+msgid "OK"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:95
+msgid "Pending"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:104
+msgid "History"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:123
+msgid "Connecting…"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:146
+msgid "Pick a request"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:147
+msgid "Select a pending request on the left to review it."
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:169
+msgid "All quiet"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:170
+msgid "No pending requests. New prompts appear here the moment they arrive."
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:173
+msgid "Waiting for uped"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:189
+msgid "No history yet"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:190
+msgid "Answered, denied and expired requests are listed here."
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:326
+#, rust-format
+msgid "via {channel}"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:332
+#, rust-format
+msgid "{age} ago"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:372
+msgid "Disconnected"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:374
+#, rust-format
+msgid "Cannot reach the upe daemon: {error}. Retrying…"
+msgstr ""
+
+#: crates/upe-gui/src/list.rs:411
+msgid "The request was resolved before your input was sent."
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:27
+msgid "GnuPG"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:28
+msgid "askpass"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:29
+msgid "polkit"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:30
+msgid "systemd"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:31
+msgid "system"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:32
+msgid "script"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:38
+msgid "secret"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:39
+msgid "confirm"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:40
+msgid "message"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:46
+msgid "pending"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:47
+msgid "answered"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:48
+msgid "denied"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:49
+msgid "cancelled"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:50
+msgid "expired"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:67
+msgid "cli"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:68
+msgid "tui"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:69
+msgid "terminal"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:70
+msgid "serve"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:71
+msgid "cache"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:72
+msgid "gui"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:84
+msgid "Authentication required"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:85
+msgid "Confirmation required"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:86
+msgid "Message"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:135
+msgid "program"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:136
+msgid "unit"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:138
+msgid "pid"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:142
+msgid "action"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:147
+msgid "key"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:158
+msgid "request"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:161
+msgid "via"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:162
+msgid "via unit"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:165
+msgid "systemd id"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:172
+msgid "launcher"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:173
+msgid "cgroup"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:207
+#, rust-format
+msgid "{n}s"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:208
+#, rust-format
+msgid "{n}m"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:209
+#, rust-format
+msgid "{n}h"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:210
+#, rust-format
+msgid "{n}d"
+msgstr ""
+
+#: crates/upe-gui/src/model.rs:232
+#, rust-format
+msgid "{count} frontend online"
+msgid_plural "{count} frontends online"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/upe-gui/src/model.rs:239
+#, rust-format
+msgid "{count} pending"
+msgid_plural "{count} pending"
+msgstr[0] ""
+msgstr[1] ""
+
+#: crates/upe-gui/src/popup.rs:89
+msgid "Authentication request"
+msgstr ""

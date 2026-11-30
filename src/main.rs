@@ -3,14 +3,12 @@ mod askpass;
 mod audit;
 mod cache;
 mod cli;
-mod client;
 mod config;
 mod daemon;
 mod origin;
 mod pinentry;
 mod polkit;
 mod prompt;
-mod protocol;
 mod runtime;
 mod serve;
 mod ssh_tty;
@@ -22,6 +20,7 @@ use clap::Parser;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::ExitCode;
+use upe_ipc::{client, protocol};
 
 enum Applet {
     Daemon,

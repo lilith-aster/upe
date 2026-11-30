@@ -1,3 +1,9 @@
+[workspace]
+members = [".", "crates/upe-ipc", "crates/upe-gui"]
+# upe-gui links GTK 4; build it explicitly with `cargo build -p upe-gui`.
+default-members = [".", "crates/upe-ipc"]
+resolver = "3"
+
 [package]
 name = "upe"
 version = "0.1.0"
@@ -19,6 +25,7 @@ serde_json = "1"
 textwrap = { version = "0.16", default-features = false, features = ["std", "unicode-width"] }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 toml = "0.9"
+upe-ipc = { path = "crates/upe-ipc", features = ["clap"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 zbus = { version = "5.14", default-features = false, features = ["tokio"] }
 zeroize = "1"

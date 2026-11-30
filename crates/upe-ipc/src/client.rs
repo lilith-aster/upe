@@ -2,13 +2,10 @@ use crate::protocol::{
     FrameReader, Frontend, IO_TIMEOUT, MAX_SECRET, MAX_TIMEOUT_SECS, REPLY_FRAME, Reply, Secret,
     Snapshot, Status, Submission, send,
 };
-#[cfg(test)]
-use crate::runtime::connect_in;
-use crate::runtime::{FRONTEND, REQUEST, connect};
+use crate::runtime::{FRONTEND, REQUEST, connect, connect_in};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fd::AsFd;
 use rustix::io::{Errno, read, write};
-#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +16,8 @@ pub async fn submit(request: Submission) -> Result<(Status, Option<Secret>)> {
     submit_stream(connect(REQUEST).await?, request).await
 }
 
-#[cfg(test)]
-pub(crate) async fn submit_in(dir: &Path, request: Submission) -> Result<(Status, Option<Secret>)> {
+#[doc(hidden)]
+pub async fn submit_in(dir: &Path, request: Submission) -> Result<(Status, Option<Secret>)> {
     submit_stream(connect_in(dir, REQUEST).await?, request).await
 }
 
@@ -56,8 +53,8 @@ pub async fn command(command: Frontend) -> Result<Reply> {
     command_stream(connect(FRONTEND).await?, command).await
 }
 
-#[cfg(test)]
-pub(crate) async fn command_in(dir: &Path, command: Frontend) -> Result<Reply> {
+#[doc(hidden)]
+pub async fn command_in(dir: &Path, command: Frontend) -> Result<Reply> {
     command_stream(connect_in(dir, FRONTEND).await?, command).await
 }
 
@@ -73,8 +70,8 @@ pub async fn change(request: Frontend) -> Result<()> {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn change_in(dir: &Path, request: Frontend) -> Result<()> {
+#[doc(hidden)]
+pub async fn change_in(dir: &Path, request: Frontend) -> Result<()> {
     match command_in(dir, request).await? {
         Reply::Ack => Ok(()),
         _ => bail!("unexpected reply from uped"),
@@ -88,8 +85,8 @@ pub async fn snapshot() -> Result<Arc<Snapshot>> {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn snapshot_in(dir: &Path) -> Result<Arc<Snapshot>> {
+#[doc(hidden)]
+pub async fn snapshot_in(dir: &Path) -> Result<Arc<Snapshot>> {
     match command_in(dir, Frontend::Snapshot).await? {
         Reply::Snapshot { snapshot } => Ok(snapshot),
         _ => bail!("unexpected reply from uped"),

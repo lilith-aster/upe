@@ -1,0 +1,9 @@
+crates/upe-gui/src/bridge.rs
+crates/upe-gui/src/card.rs
+crates/upe-gui/src/i18n.rs
+crates/upe-gui/src/list.rs
+crates/upe-gui/src/main.rs
+crates/upe-gui/src/model.rs
+crates/upe-gui/src/popup.rs
+crates/upe-gui/src/secret.rs
+crates/upe-gui/src/style.rs

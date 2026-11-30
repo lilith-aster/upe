@@ -1,6 +1,6 @@
 use crate::config::{Hook, Mode, Serve};
 use crate::pinentry::{MAX_LINE, escape, escaped_byte, push_escaped};
-use crate::protocol::{Kind, MAX_SECRET, Request, Secret};
+use crate::protocol::{EXEC_DISMISS_STATUS, Kind, MAX_SECRET, Request, Secret};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{
@@ -273,7 +273,7 @@ impl Job {
             result = async {
                 startup.authorize().await?;
                 interact(&mut group, mode, &self.request).await
-            } => result.ok(),
+            } => result.ok().flatten(),
         };
         if let Some(decision) = decision {
             decide(decision);
@@ -472,18 +472,20 @@ impl Drop for Group {
     }
 }
 
-async fn interact(group: &mut Group, mode: Mode, request: &Request) -> Result<Decision> {
+/// `Ok(None)` means the serve stepped aside without deciding, leaving the
+/// request to the other channels.
+async fn interact(group: &mut Group, mode: Mode, request: &Request) -> Result<Option<Decision>> {
     match mode {
         Mode::Exec => exec(group, request).await,
         Mode::Pinentry => {
             let output = group.stdin()?;
             let input = group.stdout()?.context("pinentry stdout missing")?;
-            Assuan::new(input, output).ask(request).await
+            Assuan::new(input, output).ask(request).await.map(Some)
         }
     }
 }
 
-async fn exec(group: &mut Group, request: &Request) -> Result<Decision> {
+async fn exec(group: &mut Group, request: &Request) -> Result<Option<Decision>> {
     let mut input = group.stdin()?;
     let mut output = group.stdout()?;
     let mut payload = serde_json::to_vec(request)?;
@@ -518,11 +520,13 @@ async fn exec(group: &mut Group, request: &Request) -> Result<Decision> {
             (code, answer)
         }
     };
-    if code != 0 {
-        return Ok(Decision::Deny);
+    match code {
+        0 => {}
+        EXEC_DISMISS_STATUS => return Ok(None),
+        _ => return Ok(Some(Decision::Deny)),
     }
     let secret = answer.map(Secret::new).transpose()?;
-    Ok(Decision::Answer(secret))
+    Ok(Some(Decision::Answer(secret)))
 }
 
 async fn read_exec_secret(reader: &mut ChildStdout) -> Result<Zeroizing<Vec<u8>>> {
