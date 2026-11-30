@@ -1,6 +1,6 @@
 use crate::config::{Hook, Mode, Serve};
 use crate::pinentry::{MAX_LINE, escape, escaped_byte, push_escaped};
-use crate::protocol::{EXEC_DISMISS_STATUS, Kind, MAX_SECRET, Request, Secret};
+use crate::protocol::{EXEC_APPROVE, EXEC_DENY, Kind, MAX_SECRET, Request, Secret};
 use anyhow::{Context, Result, bail, ensure};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::{
@@ -252,13 +252,8 @@ impl Job {
         else {
             return;
         };
-        command.stdin(Stdio::piped()).stdout(
-            if mode == Mode::Pinentry || self.request.submission.kind == Kind::Secret {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            },
-        );
+        // Both modes answer on stdout: Assuan replies, or the exec verdict.
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut group = tokio::select! {
             biased;
             _ = self.cancelled.changed() => return,
@@ -487,7 +482,7 @@ async fn interact(group: &mut Group, mode: Mode, request: &Request) -> Result<Op
 
 async fn exec(group: &mut Group, request: &Request) -> Result<Option<Decision>> {
     let mut input = group.stdin()?;
-    let mut output = group.stdout()?;
+    let mut output = group.stdout()?.context("exec stdout missing")?;
     let mut payload = serde_json::to_vec(request)?;
     payload.push(b'\n');
     let write_payload = async move {
@@ -497,59 +492,74 @@ async fn exec(group: &mut Group, request: &Request) -> Result<Option<Decision>> 
             Err(error) => Err(error.into()),
         }
     };
-    let read_answer = async {
-        if let Some(ref mut output) = output {
-            read_exec_secret(output).await.map(Some)
-        } else {
-            Ok(None)
-        }
-    };
+    let read_answer = read_exec_output(&mut output);
     let io = async { tokio::try_join!(write_payload, read_answer).map(|(_, answer)| answer) };
     let wait = group.exit_code();
     tokio::pin!(wait, io);
-    let (code, answer) = tokio::select! {
+    // A nonzero exit or a signal is not a decision: crashes and startup
+    // failures (such as a missing display) leave the request to other channels.
+    let answer = tokio::select! {
         biased;
         code = &mut wait => {
             let code = code?.context("exec terminated without an exit code")?;
-            let answer = if code == 0 { io.await? } else { None };
-            (code, answer)
+            if code != 0 {
+                return Ok(None);
+            }
+            io.await?
         }
         answer = &mut io => {
             let answer = answer?;
             let code = wait.await?.context("exec terminated without an exit code")?;
-            (code, answer)
+            if code != 0 {
+                return Ok(None);
+            }
+            answer
         }
     };
-    match code {
-        0 => {}
-        EXEC_DISMISS_STATUS => return Ok(None),
-        _ => return Ok(Some(Decision::Deny)),
-    }
-    let secret = answer.map(Secret::new).transpose()?;
-    Ok(Some(Decision::Answer(secret)))
+    Ok(exec_decision(request.submission.kind, &answer))
 }
 
-async fn read_exec_secret(reader: &mut ChildStdout) -> Result<Zeroizing<Vec<u8>>> {
-    // Leave space for a single LF or CRLF and a byte to detect overflow.
-    let mut secret = Zeroizing::new(Vec::with_capacity(MAX_SECRET + 3));
+/// Reads an exec verdict: `deny`, or `approve` followed for secrets by the
+/// secret on the next line. Anything else decides nothing.
+fn exec_decision(kind: Kind, output: &[u8]) -> Option<Decision> {
+    let (verdict, rest) = match output.iter().position(|&byte| byte == b'\n') {
+        Some(end) => (&output[..end], &output[end + 1..]),
+        None => (output, &output[output.len()..]),
+    };
+    let verdict = verdict.strip_suffix(b"\r").unwrap_or(verdict);
+    if verdict == EXEC_DENY.as_bytes() {
+        return rest.is_empty().then_some(Decision::Deny);
+    }
+    if verdict != EXEC_APPROVE.as_bytes() {
+        return None;
+    }
+    if kind != Kind::Secret {
+        return rest.is_empty().then_some(Decision::Answer(None));
+    }
+    let mut secret = rest;
+    if let Some(stripped) = secret.strip_suffix(b"\n") {
+        secret = stripped.strip_suffix(b"\r").unwrap_or(stripped);
+    }
+    let secret = Secret::new(Zeroizing::new(secret.to_vec())).ok()?;
+    Some(Decision::Answer(Some(secret)))
+}
+
+async fn read_exec_output(reader: &mut ChildStdout) -> Result<Zeroizing<Vec<u8>>> {
+    // The verdict line, the secret, a line ending and a byte to detect overflow.
+    let limit = EXEC_APPROVE.len() + 2 + MAX_SECRET + 3;
+    let mut output = Zeroizing::new(Vec::with_capacity(limit));
     let mut buffer = Zeroizing::new([0; 1024]);
     loop {
-        let remaining = (MAX_SECRET + 3 - secret.len()).min(buffer.len());
+        let remaining = (limit - output.len()).min(buffer.len());
         ensure!(remaining > 0, "exec output exceeds the maximum secret size");
         let count = reader.read(&mut buffer[..remaining]).await?;
         if count == 0 {
             break;
         }
-        secret.extend_from_slice(&buffer[..count]);
+        output.extend_from_slice(&buffer[..count]);
         buffer[..count].zeroize();
     }
-    if secret.last() == Some(&b'\n') {
-        secret.pop();
-        if secret.last() == Some(&b'\r') {
-            secret.pop();
-        }
-    }
-    Ok(secret)
+    Ok(output)
 }
 
 struct Assuan {
@@ -723,6 +733,52 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use tokio::time::timeout;
+
+    fn answered_secret(output: &[u8]) -> Option<Vec<u8>> {
+        match exec_decision(Kind::Secret, output)? {
+            Decision::Answer(Some(secret)) => Some(secret.bytes().to_vec()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn exec_verdicts_must_be_explicit() {
+        assert_eq!(answered_secret(b"approve\ndummy\n").unwrap(), b"dummy");
+        assert_eq!(answered_secret(b"approve\r\nline\r\n").unwrap(), b"line");
+        assert_eq!(
+            answered_secret(b"approve\ntrailing\n\n").unwrap(),
+            b"trailing\n"
+        );
+        // The verdict is the first line, so a secret may itself read "deny".
+        assert_eq!(answered_secret(b"approve\ndeny\n").unwrap(), b"deny");
+        assert!(matches!(
+            exec_decision(Kind::Secret, b"deny\n"),
+            Some(Decision::Deny)
+        ));
+        assert!(matches!(
+            exec_decision(Kind::Confirm, b"approve\n"),
+            Some(Decision::Answer(None))
+        ));
+        assert!(matches!(
+            exec_decision(Kind::Message, b"approve"),
+            Some(Decision::Answer(None))
+        ));
+        for (kind, output) in [
+            (Kind::Confirm, &b""[..]),
+            (Kind::Secret, b""),
+            (Kind::Secret, b"dummy\n"),
+            (Kind::Confirm, b"yes\n"),
+            (Kind::Confirm, b"approve\nextra\n"),
+            (Kind::Secret, b"deny\nextra\n"),
+            (Kind::Secret, b"approve\nnul\0byte\n"),
+        ] {
+            assert!(
+                exec_decision(kind, output).is_none(),
+                "{:?} decided {kind:?}",
+                String::from_utf8_lossy(output)
+            );
+        }
+    }
 
     #[test]
     #[ignore = "runs in the gated child of the launcher test"]

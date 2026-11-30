@@ -1,12 +1,12 @@
 //! `upe-gui popup`: a single approval dialog driven by uped's `exec` serve.
 //!
 //! Contract (see README "serve"): one request JSON line arrives on stdin.
-//! Approval exits 0 and, for secrets, writes the secret plus a newline to
-//! stdout. Deny or Esc exits 1, which uped records as an explicit denial.
-//! The close button, closing the window, reaching the deadline or an
-//! unreadable request exit with `EXEC_DISMISS_STATUS`, leaving the request
-//! pending for other channels. When another channel answers first, uped
-//! terminates the process group with SIGTERM.
+//! A decision exits 0 with a verdict on stdout: `approve` (followed by the
+//! secret on the next line for secret requests) or `deny` (Deny button, Esc).
+//! The close button, closing the window, reaching the deadline, an unreadable
+//! request or a missing display exit 1 without a verdict, which leaves the
+//! request pending for other channels. When another channel answers first,
+//! uped terminates the process group with SIGTERM.
 
 use crate::card::{Action, Card, Presentation};
 use crate::i18n::tr;
@@ -20,15 +20,15 @@ use std::io::{BufRead, Read};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
-use upe_ipc::protocol::{EXEC_DISMISS_STATUS, Request, Status, now_ms};
+use upe_ipc::protocol::{EXEC_APPROVE, EXEC_DENY, Request, Status, now_ms};
 use zeroize::Zeroizing;
 
 pub const APP_ID: &str = "upe.Popup";
 pub const LAYER_NAMESPACE: &str = "upe-popup";
 const MAX_REQUEST: u64 = 1024 * 1024;
 const INPUT_GUARD: Duration = Duration::from_millis(450);
-const DENIED: u8 = 1;
-const DISMISSED: u8 = EXEC_DISMISS_STATUS as u8;
+/// Exit status without a verdict: uped leaves the request to other channels.
+const UNDECIDED: u8 = 1;
 
 pub fn read_request(input: impl Read) -> Result<Request> {
     let mut line = Vec::new();
@@ -50,34 +50,40 @@ pub fn read_request(input: impl Read) -> Result<Request> {
     Ok(request)
 }
 
-/// Secret bytes followed by the newline uped strips, so a trailing newline in
+/// The stdout verdict for an exit 0. A secret goes on its own line after
+/// `approve`, followed by the newline uped strips, so a trailing newline in
 /// the secret itself survives.
-pub fn encode_secret(secret: &[u8]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(secret.len() + 1));
-    out.extend_from_slice(secret);
-    out.push(b'\n');
-    out
+pub fn encode_verdict(action: &Action) -> Option<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(Vec::new());
+    match action {
+        Action::Answer(secret) => {
+            out.extend_from_slice(EXEC_APPROVE.as_bytes());
+            out.push(b'\n');
+            if let Some(secret) = secret {
+                out.reserve(secret.bytes().len() + 1);
+                out.extend_from_slice(secret.bytes());
+                out.push(b'\n');
+            }
+        }
+        Action::Deny => {
+            out.extend_from_slice(EXEC_DENY.as_bytes());
+            out.push(b'\n');
+        }
+        Action::Dismiss => return None,
+    }
+    Some(out)
 }
 
 fn finish(app: &gtk::Application, exit: &Cell<u8>, action: Action) {
-    match action {
-        Action::Answer(secret) => {
-            if let Some(secret) = secret {
-                let written = upe_ipc::client::stdout_bytes(&encode_secret(secret.bytes()));
-                if let Err(error) = written {
-                    eprintln!("upe-gui: {error:#}");
-                    app.quit();
-                    return;
-                }
-            }
-            // uped reads stdout until EOF; close it now rather than at exit.
-            if let Ok(null) = std::fs::File::open("/dev/null") {
-                let _ = rustix::stdio::dup2_stdout(&null);
-            }
-            exit.set(0);
+    if let Some(verdict) = encode_verdict(&action) {
+        match upe_ipc::client::stdout_bytes(&verdict) {
+            Ok(()) => exit.set(0),
+            Err(error) => eprintln!("upe-gui: {error:#}"),
         }
-        Action::Deny => exit.set(DENIED),
-        Action::Dismiss => exit.set(DISMISSED),
+        // uped reads stdout until EOF; close it now rather than at exit.
+        if let Ok(null) = std::fs::File::open("/dev/null") {
+            let _ = rustix::stdio::dup2_stdout(&null);
+        }
     }
     app.quit();
 }
@@ -161,7 +167,7 @@ pub fn run() -> ExitCode {
         Ok(request) => request,
         Err(error) => {
             eprintln!("upe-gui: {error:#}");
-            return ExitCode::from(DISMISSED);
+            return ExitCode::from(UNDECIDED);
         }
     };
     // Without a display (an SSH-only login, a session that has not exported
@@ -169,10 +175,10 @@ pub fn run() -> ExitCode {
     // reads as a denial. Step aside so the terminal channels can answer.
     if let Err(error) = gtk::init() {
         eprintln!("upe-gui: {error}");
-        return ExitCode::from(DISMISSED);
+        return ExitCode::from(UNDECIDED);
     }
     // Anything other than an explicit answer leaves the request pending.
-    let exit = Rc::new(Cell::new(DISMISSED));
+    let exit = Rc::new(Cell::new(UNDECIDED));
     let app = gtk::Application::builder()
         .application_id(APP_ID)
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
@@ -222,8 +228,17 @@ mod tests {
     }
 
     #[test]
-    fn encoded_secret_ends_with_the_newline_uped_strips() {
-        assert_eq!(&encode_secret(b"dummy")[..], b"dummy\n");
-        assert_eq!(&encode_secret(b"line\n")[..], b"line\n\n");
+    fn verdicts_follow_the_exec_contract() {
+        let secret = |bytes: &[u8]| {
+            Action::Answer(Some(
+                upe_ipc::protocol::Secret::new(Zeroizing::new(bytes.to_vec())).unwrap(),
+            ))
+        };
+        let verdict = |action| encode_verdict(&action).map(|out| out.to_vec());
+        assert_eq!(verdict(secret(b"dummy")).unwrap(), b"approve\ndummy\n");
+        assert_eq!(verdict(secret(b"line\n")).unwrap(), b"approve\nline\n\n");
+        assert_eq!(verdict(Action::Answer(None)).unwrap(), b"approve\n");
+        assert_eq!(verdict(Action::Deny).unwrap(), b"deny\n");
+        assert!(verdict(Action::Dismiss).is_none());
     }
 }

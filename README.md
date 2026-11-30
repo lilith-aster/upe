@@ -158,7 +158,15 @@ timeout_secs = 5
 每个新请求都会发给所有在线前端，并为每个已配置的 serve 登记一次启动。最多 4 个线程并行创建启动进程。uped 接管进程组后才执行配置中的命令。稍后连接的前端会立即收到全部待处理请求。任一渠道给出有效答复或明确拒绝后，其他前端会移除请求，uped 会向相应的 serve 进程组发送 SIGTERM，并在 250 毫秒后用 SIGKILL 清理仍在组内的进程。请求到期、请求方断开或守护进程退出时也会清理进程组。
 
 - `pinentry` 经 Assuan 向外部 pinentry 程序发送密码、确认或消息提示。若字段转义后超出 Assuan 单行长度，完整提示仍可在其他渠道查看。
-- `exec` 从 stdin 接收一行请求 JSON。退出码 0 表示批准，75（`EX_TEMPFAIL`）表示放弃处理、请求留给其余渠道，其他退出码表示明确拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动失败或响应无效时，其余渠道仍可处理请求。
+- `exec` 从 stdin 接收一行请求 JSON，以退出码 0 加 stdout 第一行的裁决作答：`approve` 表示批准，密码请求在下一行给出密码（去掉一个末尾 LF 或 CRLF）；仅一行 `deny` 表示明确拒绝。非 0 退出、被信号终止、启动失败或输出不符合上述格式都不算决定，请求留给其余渠道。示例：
+
+  ```sh
+  # 确认请求
+  if confirm-somehow; then echo approve; else echo deny; fi
+  # 密码请求
+  pass=$(fuzzel --dmenu --password) || exit 1   # 取消只退出，不作决定
+  printf 'approve\n%s\n' "$pass"
+  ```
 
 serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。serve 和 hook 都会收到 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT`、`UPE_REQUESTER_EXE`、`UPE_REQUESTER_UNIT` 和 `UPE_POLKIT_ACTION`（对于经代理转发的 systemd 密码请求，`UPE_REQUESTER_*` 反映实际请求者，而非代理本身）。环境变量中的 NUL 会替换成 Unicode 替换字符。
 
@@ -198,11 +206,11 @@ command = ["/usr/bin/upe-gui", "popup"]
 # env = { WAYLAND_DISPLAY = "wayland-1" }
 ```
 
-`upe-gui popup` 从 stdin 读取一行请求 JSON（上限 1 MiB），退出码约定如下：
+`upe-gui popup` 从 stdin 读取一行请求 JSON（上限 1 MiB），按 `exec` 约定作答：
 
-- `0`：批准。密码请求会把密码加一个换行写到 stdout 并立即关闭 stdout，uped 去掉一个末尾换行。
-- `1`：明确拒绝，即点击拒绝或按 `Esc`，等同 pinentry 取消。
-- `75`：放弃处理，请求保持待处理，交给列表页、`upe-tui`、SSH 终端等其余渠道。点击卡片右上角的 ×、关闭窗口、到达期限、stdin 无效或无法连接图形会话（例如仅有 SSH 登录）时使用该退出码。
+- 批准：输出 `approve`，密码请求在下一行写入密码，随后立即关闭 stdout 并以 0 退出。
+- 拒绝：点击拒绝或按 `Esc`，输出 `deny` 并以 0 退出，等同 pinentry 取消。
+- 不作决定：点击卡片右上角的 ×、关闭窗口、到达期限、stdin 无效或无法连接图形会话（例如仅有 SSH 登录）时不输出裁决、以 1 退出，请求保持待处理，交给列表页、`upe-tui`、SSH 终端等其余渠道。
 
 其他渠道先答复时，uped 向其发送 SIGTERM，弹窗随之消失。uped 以自己的环境启动命令，因此 `WAYLAND_DISPLAY` 必须传给 uped：在合成器启动脚本中执行 `systemctl --user import-environment WAYLAND_DISPLAY`，或在 serve 的 `env` 表里设置。
 

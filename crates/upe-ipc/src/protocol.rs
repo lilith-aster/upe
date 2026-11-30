@@ -20,10 +20,12 @@ pub const COMMAND_FRAME: usize = 128 * 1024;
 pub const REPLY_FRAME: usize = 5 * 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION: u16 = 1;
-/// Exit status (sysexits `EX_TEMPFAIL`) with which an `exec` serve steps
-/// aside without answering; the request stays pending for other channels.
-/// Status 0 approves and every other status denies.
-pub const EXEC_DISMISS_STATUS: i32 = 75;
+/// First stdout line with which an `exec` serve that exits 0 approves; for
+/// secret requests the secret follows on the next line.
+pub const EXEC_APPROVE: &str = "approve";
+/// Sole stdout line with which an `exec` serve that exits 0 denies. Any other
+/// outcome, including a nonzero exit or a signal, leaves the request pending.
+pub const EXEC_DENY: &str = "deny";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]

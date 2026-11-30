@@ -454,7 +454,7 @@ mode = "exec"
 command = ["sh", "-c", '''
 printf 'first\n' >> "$1"
 while [ ! -e "$2" ]; do sleep 0.02; done
-printf 'first-result\n'
+printf 'approve\nfirst-result\n'
 ''', "sh", "{}", "{}"]
 
 [serve.second]
@@ -525,7 +525,7 @@ fn exec_receives_request_metadata_without_retaining_the_returned_secret() {
             r#"
 [serve.example]
 mode = "exec"
-command = ["sh", "-c", 'if [ "$UPE_PROMPT" = "exec-deny" ]; then exit 17; fi; IFS= read -r payload; case "$payload" in *exec-request*) ;; *) exit 20;; esac; test "$UPE_KIND|$UPE_SOURCE|$UPE_PROMPT|$UPE_DESC|$EXTRA" = "secret|cli|exec-request|example description|enabled" || exit 21; test -n "$UPE_ID" && test -n "$UPE_ORIGIN_EXE" || exit 22; printf "exec-result\r\n"']
+command = ["sh", "-c", 'if [ "$UPE_PROMPT" = "exec-deny" ]; then echo deny; exit 0; fi; IFS= read -r payload; case "$payload" in *exec-request*) ;; *) exit 20;; esac; test "$UPE_KIND|$UPE_SOURCE|$UPE_PROMPT|$UPE_DESC|$EXTRA" = "secret|cli|exec-request|example description|enabled" || exit 21; test -n "$UPE_ID" && test -n "$UPE_ORIGIN_EXE" || exit 22; printf "approve\r\nexec-result\r\n"']
 env = { EXTRA = "enabled" }
 "#,
         ),
@@ -557,7 +557,7 @@ fn malformed_output_and_startup_errors_leave_the_request_pending() {
         r#"
 [serve.malformed]
 mode = "exec"
-command = ["sh", "-c", 'printf "called\n" >> "$1"; printf "invalid\000answer\n"', "sh", "{}"]
+command = ["sh", "-c", 'printf "called\n" >> "$1"; printf "approve\ninvalid\000answer\n"', "sh", "{}"]
 [serve.bad_pinentry]
 mode = "pinentry"
 command = ["sh", "-c", 'printf "called\n" >> "$1"; printf "malformed-greeting\n"', "sh", "{}"]
@@ -582,34 +582,42 @@ command = ["/nonexistent/upe-test-binary"]
 }
 
 #[test]
-fn exec_dismiss_status_leaves_the_request_to_other_channels() {
+fn exec_without_an_explicit_verdict_leaves_the_request_to_other_channels() {
     let dir = tempfile::tempdir().unwrap();
-    let events = dir.path().join("dismissed");
+    let events = dir.path().join("undecided");
+    // A failed start, a crash, a signal, silence and an unknown verdict.
     let config = format!(
         r#"
-[serve.dismiss]
+[serve.failure]
 mode = "exec"
-command = ["sh", "-c", 'printf "dismissed\n" >> "$1"; exit 75', "sh", "{}"]
+command = ["sh", "-c", 'printf "failure\n" >> "$1"; exit 1', "sh", "{events}"]
+[serve.signal]
+mode = "exec"
+command = ["sh", "-c", 'printf "signal\n" >> "$1"; kill -KILL $$', "sh", "{events}"]
+[serve.silent]
+mode = "exec"
+command = ["sh", "-c", 'printf "silent\n" >> "$1"', "sh", "{events}"]
+[serve.unknown]
+mode = "exec"
+command = ["sh", "-c", 'printf "unknown\n" >> "$1"; printf "maybe\n"', "sh", "{events}"]
 "#,
-        events.display(),
+        events = events.display(),
     );
     let daemon = Daemon::with_config(dir, Some(&config));
-    let requester = daemon.ask(&["ask", "--timeout", "4", "dismissed by serve"]);
-    let request = daemon.request("dismissed by serve");
+    let requester = daemon.ask(&["ask", "--kind", "confirm", "--timeout", "4", "no verdict"]);
+    let request = daemon.request("no verdict");
     let id = request["id"].as_str().unwrap();
-    wait_until("dismissing serve did not run", || {
-        std::fs::read_to_string(&events).is_ok_and(|events| events == "dismissed\n")
+    wait_until("undecided serves did not all run", || {
+        std::fs::read_to_string(&events).is_ok_and(|events| events.lines().count() == 4)
     });
-    // Give uped time to act on the exit status before checking it did nothing.
+    // Give uped time to act on the exits before checking it did nothing.
     thread::sleep(Duration::from_millis(200));
     let output = daemon.run(&["state", "--json"]);
     let state: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(state["pending"][0]["id"], id);
 
-    assert!(daemon.answer(id, b"after-dismiss").status.success());
-    let output = requester.wait_with_output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"after-dismiss\n");
+    assert!(daemon.run(&["answer", "--yes", id]).status.success());
+    assert!(requester.wait_with_output().unwrap().status.success());
     wait_for_history(&daemon, id, "answered");
 }
 
@@ -1464,8 +1472,8 @@ fn serve_receives_polkit_action_and_ask_password_source() {
 mode = "exec"
 command = ["sh", "-c", '''
 case "$UPE_SOURCE|$UPE_POLKIT_ACTION" in
-    "polkit|org.freedesktop.systemd1.manage-units") printf "polkit-pass\n";;
-    "ask-password|") printf "systemd-pass\n";;
+    "polkit|org.freedesktop.systemd1.manage-units") printf "approve\npolkit-pass\n";;
+    "ask-password|") printf "approve\nsystemd-pass\n";;
     *) exit 12;;
 esac
 ''']
