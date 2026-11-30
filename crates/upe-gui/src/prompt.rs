@@ -1,4 +1,4 @@
-//! `upe-gui popup`: a single approval dialog driven by uped's `exec` serve.
+//! `upe-gui prompt`: a single approval dialog driven by uped's `exec` serve.
 //!
 //! Contract (see README "serve"): one request JSON line arrives on stdin.
 //! A decision exits 0 with a verdict on stdout: `approve` (followed by the
@@ -6,7 +6,9 @@
 //! The close button, closing the window, reaching the deadline, an unreadable
 //! request or a missing display exit 1 without a verdict, which leaves the
 //! request pending for other channels. When another channel answers first,
-//! uped terminates the process group with SIGTERM.
+//! uped terminates the process group with SIGTERM and closes the pipes; the
+//! dialog also quits when stdout hangs up, so it closes even when started
+//! through a launcher such as `systemd-run --pipe`.
 
 use crate::card::{Action, Card, Presentation};
 use crate::i18n::tr;
@@ -15,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use rustix::event::{PollFd, PollFlags};
 use std::cell::Cell;
 use std::io::{BufRead, Read};
 use std::process::ExitCode;
@@ -86,6 +89,39 @@ fn finish(app: &gtk::Application, exit: &Cell<u8>, action: Action) {
         }
     }
     app.quit();
+}
+
+/// Quits without a verdict once nobody reads stdout any more: uped closes its
+/// end when the request is resolved elsewhere. A launcher such as
+/// `systemd-run --pipe` hands this pipe through but does not stop the dialog
+/// when it is itself terminated, so the signal alone is not enough.
+fn watch_stdout(app: &gtk::Application) {
+    let (sender, closed) = async_channel::bounded::<()>(1);
+    let spawned = std::thread::Builder::new()
+        .name("upe-gui-stdout".to_owned())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            let mut fds = [PollFd::new(&stdout, PollFlags::empty())];
+            loop {
+                match rustix::event::poll(&mut fds, None) {
+                    Ok(_) if fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) => {
+                        let _ = sender.send_blocking(());
+                        return;
+                    }
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+    if spawned.is_err() {
+        return;
+    }
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        if closed.recv().await.is_ok() {
+            app.quit();
+        }
+    });
 }
 
 fn build(app: &gtk::Application, request: &Request, exit: Rc<Cell<u8>>) {
@@ -186,7 +222,10 @@ pub fn run() -> ExitCode {
     // SIGTERM from uped keeps its default action: the process ends at once and
     // GTK's secure memory holding any typed secret goes with it.
     let exit_ref = exit.clone();
-    app.connect_activate(move |app| build(app, &request, exit_ref.clone()));
+    app.connect_activate(move |app| {
+        build(app, &request, exit_ref.clone());
+        watch_stdout(app);
+    });
     app.run_with_args::<&str>(&[]);
     ExitCode::from(exit.get())
 }

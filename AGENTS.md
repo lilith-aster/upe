@@ -6,7 +6,7 @@ upe is a Linux Rust application that brokers GnuPG pinentry and SSH, sudo, and G
 
 `src/main.rs` dispatches the CLI and the `uped`, `upe-tui`, `upe-pinentry`, and `upe-askpass` applets from one executable. Request handling lives in `src/daemon.rs`, which keeps only the daemon listener code in `src/runtime.rs` and process metadata in `src/origin.rs`. Frontend and adapter code lives in `src/cli.rs`, `src/tui.rs`, `src/pinentry.rs`, and `src/askpass.rs`.
 
-`crates/upe-ipc` is the shared library: wire messages in `crates/upe-ipc/src/protocol.rs`, socket paths and connect helpers in `crates/upe-ipc/src/runtime.rs`, and the client in `crates/upe-ipc/src/client.rs`. `crates/upe-gui` is the standalone GTK 4 binary `upe-gui` (list page and `popup` approval dialog; it is not part of the multicall executable). It has `data/` (desktop entry, `style.css`) and `po/` (gettext catalogs for domain `upe-gui`).
+`crates/upe-ipc` is the shared library: wire messages in `crates/upe-ipc/src/protocol.rs`, socket paths and connect helpers in `crates/upe-ipc/src/runtime.rs`, and the client in `crates/upe-ipc/src/client.rs`. `crates/upe-gui` is the standalone GTK 4 binary `upe-gui` (list page and the `prompt` approval dialog; it is not part of the multicall executable). It has `data/` (desktop entry, `style.css`) and `po/` (gettext catalogs for domain `upe-gui`).
 
 Integration tests live in `tests/flow.rs`. User-level systemd units live in `systemd/`, and the Fedora RPM spec is `packaging/fedora/upe.spec`. See `README.md` for installation and integration examples.
 

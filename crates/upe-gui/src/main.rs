@@ -6,7 +6,7 @@ mod card;
 mod i18n;
 mod list;
 mod model;
-mod popup;
+mod prompt;
 mod secret;
 mod style;
 
@@ -29,7 +29,7 @@ enum Command {
     /// Show pending requests and history (the default).
     List,
     /// Show one approval dialog for the request JSON on stdin; for `exec` serves.
-    Popup,
+    Prompt,
 }
 
 fn main() -> ExitCode {
@@ -37,6 +37,6 @@ fn main() -> ExitCode {
     i18n::init();
     match cli.command.unwrap_or(Command::List) {
         Command::List => list::run(),
-        Command::Popup => popup::run(),
+        Command::Prompt => prompt::run(),
     }
 }

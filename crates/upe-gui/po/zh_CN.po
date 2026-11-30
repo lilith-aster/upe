@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: upe-gui 0.1.0\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-30 16:02+0800\n"
+"POT-Creation-Date: 2026-11-30 16:35+0800\n"
 "PO-Revision-Date: 2026-11-30 16:00+0800\n"
 "Last-Translator: upe contributors\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -276,6 +276,6 @@ msgid "{count} pending"
 msgid_plural "{count} pending"
 msgstr[0] "{count} 个待处理"
 
-#: crates/upe-gui/src/popup.rs:89
+#: crates/upe-gui/src/prompt.rs:95
 msgid "Authentication request"
 msgstr "认证请求"

@@ -179,7 +179,7 @@ serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 
 `upe-gui` 是可选的 GTK 4 前端，独立于 `upe` 多调用二进制，没有符号链接。它提供两个页面：
 
 - **列表页**（`upe-gui` 或 `upe-gui list`）：`upe-tui` 的图形版。左侧是带倒计时的待处理请求，右侧是选中请求的卡片，显示来源和类型、标题、描述、错误横幅，以及请求者程序、单元、PID、polkit 操作和密钥；“更多详情”展开后含 cgroup、启动者、环境提示和 polkit 详情。密码请求提供输入框，`Esc` 拒绝，`Enter` 提交或批准。页头切换待处理与历史，并显示在线前端的数量（包括本窗口）。该页面订阅 `frontend.sock`，因此与 `upe-tui` 一样受 `[frontend]` cgroup 准入约束，答复在历史和审计日志中记为 `gui` 渠道。uped 未运行时显示“Waiting for uped”页并每 2 秒重连。输入期间请求被其他渠道处理时，草稿会被丢弃并弹出提示，不会自动选中其他请求。应用 ID 为 `upe.Gui`，重复启动只会呈现已有窗口。
-- **批准弹窗**（`upe-gui popup`）：供 uped 的 `exec` serve 按需启动，每个请求一个进程。
+- **批准弹窗**（`upe-gui prompt`）：供 uped 的 `exec` serve 按需启动，每个请求一个进程。
 
 ### 构建与安装
 
@@ -202,17 +202,21 @@ msgfmt -o ~/.local/share/locale/zh_CN/LC_MESSAGES/upe-gui.mo crates/upe-gui/po/z
 ```toml
 [serve.gui]
 mode = "exec"
-command = ["/usr/bin/upe-gui", "popup"]
+command = ["/usr/bin/upe-gui", "prompt"]
 # env = { WAYLAND_DISPLAY = "wayland-1" }
 ```
 
-`upe-gui popup` 从 stdin 读取一行请求 JSON（上限 1 MiB），按 `exec` 约定作答：
+`upe-gui prompt` 从 stdin 读取一行请求 JSON（上限 1 MiB），按 `exec` 约定作答：
 
 - 批准：输出 `approve`，密码请求在下一行写入密码，随后立即关闭 stdout 并以 0 退出。
 - 拒绝：点击拒绝或按 `Esc`，输出 `deny` 并以 0 退出，等同 pinentry 取消。
 - 不作决定：点击卡片右上角的 ×、关闭窗口、到达期限、stdin 无效或无法连接图形会话（例如仅有 SSH 登录）时不输出裁决、以 1 退出，请求保持待处理，交给列表页、`upe-tui`、SSH 终端等其余渠道。
 
-其他渠道先答复时，uped 向其发送 SIGTERM，弹窗随之消失。uped 以自己的环境启动命令，因此 `WAYLAND_DISPLAY` 必须传给 uped：在合成器启动脚本中执行 `systemctl --user import-environment WAYLAND_DISPLAY`，或在 serve 的 `env` 表里设置。
+其他渠道先答复时，uped 向其发送 SIGTERM 并关闭管道；弹窗在 stdout 挂断时也会退出，因此经启动器间接运行时同样会消失。uped 以自己的环境启动命令，因此 `WAYLAND_DISPLAY` 必须传给 uped：在合成器启动脚本中执行 `systemctl --user import-environment WAYLAND_DISPLAY`，或在 serve 的 `env` 表里设置。也可以用 `systemd-run --pipe` 在 systemd 用户实例中启动弹窗，让它使用会话导入的环境，stdin、stdout 和退出码都会透传：
+
+```toml
+command = ["systemd-run", "--user", "--pipe", "--quiet", "--collect", "/usr/bin/upe-gui", "prompt"]
+```
 
 弹窗在支持 wlr-layer-shell 的合成器上显示为 Overlay 层覆盖：锚定全部边缘，独占键盘，命名空间为 `upe-popup`，背景变暗，卡片居中。X11、GNOME 等没有 layer-shell 的环境回退为普通窗口（应用 ID `upe.Popup`）。弹窗出现后约 450 毫秒内忽略输入，避免本来输入给其他窗口的按键误答复。systemd 标记 `Silent=` 的请求隐藏已输入长度。密码直接从 `GtkPasswordEntry` 的安全缓冲区读入清零缓冲区，使用后清除。
 
