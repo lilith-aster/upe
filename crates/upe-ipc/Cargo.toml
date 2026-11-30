@@ -1,0 +1,20 @@
+[package]
+name = "upe-ipc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "IPC protocol and client helpers for the upe daemon"
+publish = false
+
+[features]
+clap = ["dep:clap"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"], optional = true }
+rustix = { version = "1", features = ["fs", "process", "time"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = "1"

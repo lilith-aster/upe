@@ -20,8 +20,13 @@ pub const COMMAND_FRAME: usize = 128 * 1024;
 pub const REPLY_FRAME: usize = 5 * 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION: u16 = 1;
+/// Exit status (sysexits `EX_TEMPFAIL`) with which an `exec` serve steps
+/// aside without answering; the request stays pending for other channels.
+/// Status 0 approves and every other status denies.
+pub const EXEC_DISMISS_STATUS: i32 = 75;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Secret,
@@ -81,6 +86,7 @@ pub enum Channel {
     Prompt,
     Serve,
     Cache,
+    Gui,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -313,6 +319,8 @@ pub enum Frontend {
     TuiDeny { id: String },
     PromptAnswer { id: String, secret: Option<Secret> },
     PromptDeny { id: String },
+    GuiAnswer { id: String, secret: Option<Secret> },
+    GuiDeny { id: String },
     CacheClear,
 }
 

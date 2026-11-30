@@ -802,6 +802,12 @@ async fn handle_frontend(mut stream: UnixStream, daemon: Arc<Daemon>) -> Result<
         Frontend::TuiDeny { id } => {
             command_reply(daemon.resolve(&id, true, None, Channel::Tui).await)
         }
+        Frontend::GuiAnswer { id, secret } => {
+            command_reply(daemon.resolve(&id, false, secret, Channel::Gui).await)
+        }
+        Frontend::GuiDeny { id } => {
+            command_reply(daemon.resolve(&id, true, None, Channel::Gui).await)
+        }
         Frontend::CacheClear => command_reply(daemon.clear_cache()),
     };
     send(&mut writer, reply).await

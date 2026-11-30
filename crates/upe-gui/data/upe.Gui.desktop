@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=upe
+GenericName=Authentication Prompts
+GenericName[zh_CN]=认证请求
+Comment=Review and answer pending authentication prompts
+Comment[zh_CN]=查看并回答待处理的认证请求
+Exec=upe-gui
+Icon=dialog-password
+Terminal=false
+Categories=Utility;Security;
+Keywords=pinentry;askpass;polkit;password;gpg;ssh;
+StartupNotify=true

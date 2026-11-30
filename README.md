@@ -34,6 +34,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now uped.socket
 ```
 
+图形界面 `upe-gui` 是独立二进制，不属于上述构建，需要时另行构建，见“图形界面（upe-gui）”一节。
+
 把 `~/.local/bin` 加入本机和 SSH 会话的 `PATH`，或者直接使用绝对路径。套接字位于 `$XDG_RUNTIME_DIR/upe/`。若没有导出 `XDG_RUNTIME_DIR`，upe 使用 `/run/user/<当前 UID>/upe/`。没有 systemd 用户会话时，可以将 `XDG_RUNTIME_DIR` 指向当前用户的临时目录，并在前台启动 `upe uped`。
 
 ## 试用
@@ -156,13 +158,80 @@ timeout_secs = 5
 每个新请求都会发给所有在线前端，并为每个已配置的 serve 登记一次启动。最多 4 个线程并行创建启动进程。uped 接管进程组后才执行配置中的命令。稍后连接的前端会立即收到全部待处理请求。任一渠道给出有效答复或明确拒绝后，其他前端会移除请求，uped 会向相应的 serve 进程组发送 SIGTERM，并在 250 毫秒后用 SIGKILL 清理仍在组内的进程。请求到期、请求方断开或守护进程退出时也会清理进程组。
 
 - `pinentry` 经 Assuan 向外部 pinentry 程序发送密码、确认或消息提示。若字段转义后超出 Assuan 单行长度，完整提示仍可在其他渠道查看。
-- `exec` 从 stdin 接收一行请求 JSON。退出码 0 表示批准，其他退出码表示明确拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动失败或响应无效时，其余渠道仍可处理请求。
+- `exec` 从 stdin 接收一行请求 JSON。退出码 0 表示批准，75（`EX_TEMPFAIL`）表示放弃处理、请求留给其余渠道，其他退出码表示明确拒绝。密码请求从 stdout 读取密码并去掉一个末尾 LF 或 CRLF。命令启动失败或响应无效时，其余渠道仍可处理请求。
 
 serve 使用 uped 的环境，可通过各自的 `env` 表补充变量，例如 `env = { WAYLAND_DISPLAY = "wayland-1" }`。serve 和 hook 都会收到 `UPE_ID`、`UPE_KIND`、`UPE_SOURCE`、`UPE_PROMPT`、`UPE_DESC`、`UPE_ORIGIN_EXE`、`UPE_ORIGIN_UNIT`、`UPE_REQUESTER_EXE`、`UPE_REQUESTER_UNIT` 和 `UPE_POLKIT_ACTION`（对于经代理转发的 systemd 密码请求，`UPE_REQUESTER_*` 反映实际请求者，而非代理本身）。环境变量中的 NUL 会替换成 Unicode 替换字符。
 
 若配置中省略 `[hook]`，`uped` 默认运行信号钩子：当以 `/usr/bin/upe` 运行且存在 `/usr/libexec/upe/upe-signal`（仓库内提供于 `scripts/upe-signal`）时执行该脚本，否则直接调用当前可执行文件的 `signal-ttys` 子命令（`upe signal-ttys`）。若自定义 `[hook].on_request` 且仍需通知已登记的 SSH 终端，可在脚本中先执行 `upe signal-ttys`（例如在 `notify-send` 或 `ntfy` 之前）。`[hook].on_request` 为已分发的请求异步启动通知脚本，stdin、stdout 和 stderr 均接入 `/dev/null`。它独立于审批继续运行，退出状态仅用于记录失败。超时（默认 5 秒）包括排队和启动耗时，超时或 uped 退出时会清理进程组。最多同时处理 16 个 hook，超过时跳过新的 hook 并尝试记录日志。日志由长度为 32 的队列异步写入，队列满时丢弃新的日志消息。
 
 从旧配置迁移时，删除 `[[route]]` 和 serve 的 `when` 字段，将 `notify` serve 的命令移入 `[hook].on_request`。
+
+## 图形界面（upe-gui）
+
+`upe-gui` 是可选的 GTK 4 前端，独立于 `upe` 多调用二进制，没有符号链接。它提供两个页面：
+
+- **列表页**（`upe-gui` 或 `upe-gui list`）：`upe-tui` 的图形版。左侧是带倒计时的待处理请求，右侧是选中请求的卡片，显示来源和类型、标题、描述、错误横幅，以及请求者程序、单元、PID、polkit 操作和密钥；“更多详情”展开后含 cgroup、启动者、环境提示和 polkit 详情。密码请求提供输入框，`Esc` 拒绝，`Enter` 提交或批准。页头切换待处理与历史，并显示在线前端的数量（包括本窗口）。该页面订阅 `frontend.sock`，因此与 `upe-tui` 一样受 `[frontend]` cgroup 准入约束，答复在历史和审计日志中记为 `gui` 渠道。uped 未运行时显示“Waiting for uped”页并每 2 秒重连。输入期间请求被其他渠道处理时，草稿会被丢弃并弹出提示，不会自动选中其他请求。应用 ID 为 `upe.Gui`，重复启动只会呈现已有窗口。
+- **批准弹窗**（`upe-gui popup`）：供 uped 的 `exec` serve 按需启动，每个请求一个进程。
+
+### 构建与安装
+
+需要 GTK 4 4.20 及以上、gtk4-layer-shell 和 gettext 的开发文件（Fedora：`gtk4-devel`、`gtk4-layer-shell-devel`、`gettext`）。工作区根目录的 `cargo build` 和 `cargo test` 默认不包含 `upe-gui`，因此不需要 GTK。`build.rs` 用 `msgfmt` 编译 `po/*.po`，没有 `msgfmt` 时构建失败。
+
+```sh
+UPE_GUI_LOCALEDIR=$HOME/.local/share/locale cargo build --release --locked -p upe-gui
+install -Dm755 target/release/upe-gui ~/.local/bin/upe-gui
+install -Dm644 crates/upe-gui/data/upe.Gui.desktop ~/.local/share/applications/upe.Gui.desktop
+install -d ~/.local/share/locale/zh_CN/LC_MESSAGES
+msgfmt -o ~/.local/share/locale/zh_CN/LC_MESSAGES/upe-gui.mo crates/upe-gui/po/zh_CN.po
+```
+
+调试构建从 `$OUT_DIR/locale` 读取翻译。发布构建读取编译期环境变量 `UPE_GUI_LOCALEDIR`（默认 `/usr/share/locale`），翻译目录须与之对应，即 `<前缀>/share/locale/zh_CN/LC_MESSAGES/upe-gui.mo`。上面的用户级安装因此在构建时设置了该变量；系统级安装可省略它并安装到 `/usr/share/locale`。RPM 提供 `upe-gui` 子包，已包含二进制、桌面文件和翻译目录。
+
+### 批准弹窗
+
+在 `config.toml` 中添加 `exec` serve：
+
+```toml
+[serve.gui]
+mode = "exec"
+command = ["/usr/bin/upe-gui", "popup"]
+# env = { WAYLAND_DISPLAY = "wayland-1" }
+```
+
+`upe-gui popup` 从 stdin 读取一行请求 JSON（上限 1 MiB），退出码约定如下：
+
+- `0`：批准。密码请求会把密码加一个换行写到 stdout 并立即关闭 stdout，uped 去掉一个末尾换行。
+- `1`：明确拒绝，即点击拒绝或按 `Esc`，等同 pinentry 取消。
+- `75`：放弃处理，请求保持待处理，交给列表页、`upe-tui`、SSH 终端等其余渠道。点击卡片右上角的 ×、关闭窗口、到达期限、stdin 无效或无法连接图形会话（例如仅有 SSH 登录）时使用该退出码。
+
+其他渠道先答复时，uped 向其发送 SIGTERM，弹窗随之消失。uped 以自己的环境启动命令，因此 `WAYLAND_DISPLAY` 必须传给 uped：在合成器启动脚本中执行 `systemctl --user import-environment WAYLAND_DISPLAY`，或在 serve 的 `env` 表里设置。
+
+弹窗在支持 wlr-layer-shell 的合成器上显示为 Overlay 层覆盖：锚定全部边缘，独占键盘，命名空间为 `upe-popup`，背景变暗，卡片居中。X11、GNOME 等没有 layer-shell 的环境回退为普通窗口（应用 ID `upe.Popup`）。弹窗出现后约 450 毫秒内忽略输入，避免本来输入给其他窗口的按键误答复。systemd 标记 `Silent=` 的请求隐藏已输入长度。密码直接从 `GtkPasswordEntry` 的安全缓冲区读入清零缓冲区，使用后清除。
+
+在 niri 中可以按命名空间匹配该图层：
+
+```kdl
+layer-rule {
+    match namespace="^upe-popup$"
+    // 可选：为该覆盖层设置合成器侧效果
+}
+```
+
+### 主题与语言
+
+主题为 Catppuccin，浅色用 Latte，深色用 Mocha，跟随桌面配色方案（xdg portal 或 GtkSettings）。内置样式表是 `crates/upe-gui/data/style.css`。`$XDG_CONFIG_HOME/upe/gtk.css`（默认 `~/.config/upe/gtk.css`）以用户优先级加载，可用 CSS 自定义属性覆盖，适合配合 matugen 或 pywal：
+
+```css
+:root { --accent: #f5c2e7; --accent-2: #89dceb; }
+```
+
+可用变量有 `--accent`、`--accent-2` 以及 Catppuccin 调色板名称，如 `--base`、`--mantle`、`--crust`、`--text`、`--surface0`、`--mauve`、`--blue`。
+
+界面语言按 `LANG`、`LC_MESSAGES`、`LANGUAGE` 选择，支持 `zh_CN` 和 `C`（英文）。gettext 域为 `upe-gui`。
+
+### 快捷键
+
+列表页：`Ctrl+1` 待处理，`Ctrl+2` 历史，`Ctrl+W` 或 `Ctrl+Q` 关闭，`Esc` 拒绝，`Enter` 提交或批准。弹窗：`Enter` 批准，`Esc` 拒绝（仅含“好”按钮的消息请求中 `Esc` 等同于“好”），右上角 × 关闭弹窗但不处理请求。
 
 ## 前端准入
 
