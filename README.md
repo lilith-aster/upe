@@ -247,7 +247,7 @@ layer-rule {
 
 ## 前端准入
 
-套接字使用内核凭据校验 UID。配置 `allow_cgroups` 后，前端还须匹配至少一项，且 `deny_cgroups` 优先于允许列表。以 `/` 开头的 glob 匹配完整的 cgroup 路径，其他 glob 匹配任一层组件。匹配来自内核报告的连接进程 cgroup，适用于 TUI、`list`、`state`、`answer`、`deny` 和 `cache clear`。同 UID 进程可能把自己移入已允许的 scope。让 agent 在看不到 `$XDG_RUNTIME_DIR/upe/` 的沙箱内运行，可阻止它直接访问前端。
+套接字使用内核凭据校验 UID。配置 `allow_cgroups` 后，前端还须匹配至少一项，且 `deny_cgroups` 优先于允许列表。以 `/` 开头的 glob 匹配完整的 cgroup 路径，其他 glob 匹配任一层组件；位于 cgroup 命名空间根（路径为 `/`）的进程没有组件，此时按完整路径匹配，因此 `deny_cgroups = ["*"]` 同样拒绝它。匹配来自内核报告的连接进程 cgroup，适用于 TUI、`list`、`state`、`answer`、`deny` 和 `cache clear`。同 UID 进程可能把自己移入已允许的 scope。让 agent 在看不到 `$XDG_RUNTIME_DIR/upe/` 的沙箱内运行，可阻止它直接访问前端。
 
 请求详情中的可执行文件、调用者和 cgroup 信息来自内核及 procfs，可用来判断提示来源。历史仅在内存中记录 ID、类型、来源、处理状态和渠道；配置 `[daemon].audit_log` 后，可另行写入最小化的 JSONL 审计日志。
 

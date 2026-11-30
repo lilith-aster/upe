@@ -249,12 +249,14 @@ impl Config {
         let matches = |patterns: &[Pattern]| {
             cgroup.is_some_and(|path| {
                 patterns.iter().any(|pattern| {
-                    if pattern.as_str().starts_with('/') {
+                    let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
+                    // The root of a cgroup namespace ("/") has no component
+                    // to match, so it is matched as a whole rather than
+                    // slipping past every deny pattern.
+                    if pattern.as_str().starts_with('/') || parts.peek().is_none() {
                         pattern.matches(path)
                     } else {
-                        path.split('/')
-                            .filter(|part| !part.is_empty())
-                            .any(|part| pattern.matches(part))
+                        parts.any(|part| pattern.matches(part))
                     }
                 })
             })
@@ -362,6 +364,27 @@ fn compile_patterns(patterns: Vec<String>) -> Result<Vec<Pattern>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontend_cgroup_patterns_cover_the_namespace_root() {
+        let deny_all = Config::from_str_for_test("[frontend]\ndeny_cgroups = ['*']", None).unwrap();
+        assert!(!deny_all.frontend_allowed(Some("/")));
+        assert!(!deny_all.frontend_allowed(Some("/user.slice/session-1.scope")));
+
+        let scoped = Config::from_str_for_test(
+            "[frontend]\nallow_cgroups = ['session-*.scope']\ndeny_cgroups = ['*agent*']",
+            None,
+        )
+        .unwrap();
+        assert!(!scoped.frontend_allowed(Some("/")));
+        assert!(!scoped.frontend_allowed(None));
+        assert!(scoped.frontend_allowed(Some("/user.slice/session-1.scope")));
+        assert!(!scoped.frontend_allowed(Some("/user.slice/session-1.scope/agent")));
+
+        let open = Config::for_test(60).unwrap();
+        assert!(open.frontend_allowed(Some("/")));
+        assert!(open.frontend_allowed(None));
+    }
 
     #[test]
     fn configuration_rejects_removed_routing_options() {
