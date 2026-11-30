@@ -1,6 +1,6 @@
 Name:           upe
-Version:        0.1.0
-Release:        2%{?dist}
+Version:        0.2.0
+Release:        1%{?dist}
 Summary:        User-level broker for authentication prompts
 
 # The project has not declared a license. This metadata is for local test builds.
@@ -98,8 +98,10 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/upe.Gui.desktop
 %{_datadir}/applications/upe.Gui.desktop
 
 %changelog
-* Mon Nov 30 2026 Local build - 0.1.0-2
+* Mon Nov 30 2026 Local build - 0.2.0-1
+- Update to 0.2.0.
 - Add the upe-gui subpackage with the GTK 4 frontend, desktop entry and translations.
+- Require exec serves to print an explicit approve or deny verdict; failures no longer deny.
 
 * Sat Nov 28 2026 Local build - 0.1.0-1
 - Package the initial release and its systemd user units.
