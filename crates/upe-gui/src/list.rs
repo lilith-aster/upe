@@ -664,6 +664,10 @@ fn activate(app: &gtk::Application) {
 }
 
 pub fn run() -> ExitCode {
+    if let Err(error) = gtk::init() {
+        eprintln!("upe-gui: {error} (no graphical session; try upe-tui)");
+        return ExitCode::FAILURE;
+    }
     let app = gtk::Application::builder().application_id(APP_ID).build();
     app.connect_activate(activate);
     ExitCode::from(u8::from(app.run_with_args::<&str>(&[])))

@@ -202,7 +202,7 @@ command = ["/usr/bin/upe-gui", "popup"]
 
 - `0`：批准。密码请求会把密码加一个换行写到 stdout 并立即关闭 stdout，uped 去掉一个末尾换行。
 - `1`：明确拒绝，即点击拒绝或按 `Esc`，等同 pinentry 取消。
-- `75`：放弃处理，请求保持待处理，交给列表页、`upe-tui`、SSH 终端等其余渠道。点击卡片右上角的 ×、关闭窗口、到达期限或 stdin 无效时使用该退出码。
+- `75`：放弃处理，请求保持待处理，交给列表页、`upe-tui`、SSH 终端等其余渠道。点击卡片右上角的 ×、关闭窗口、到达期限、stdin 无效或无法连接图形会话（例如仅有 SSH 登录）时使用该退出码。
 
 其他渠道先答复时，uped 向其发送 SIGTERM，弹窗随之消失。uped 以自己的环境启动命令，因此 `WAYLAND_DISPLAY` 必须传给 uped：在合成器启动脚本中执行 `systemctl --user import-environment WAYLAND_DISPLAY`，或在 serve 的 `env` 表里设置。
 

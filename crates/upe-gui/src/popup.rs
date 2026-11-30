@@ -164,6 +164,13 @@ pub fn run() -> ExitCode {
             return ExitCode::from(DISMISSED);
         }
     };
+    // Without a display (an SSH-only login, a session that has not exported
+    // WAYLAND_DISPLAY to uped yet) GTK's own init would exit 1, which uped
+    // reads as a denial. Step aside so the terminal channels can answer.
+    if let Err(error) = gtk::init() {
+        eprintln!("upe-gui: {error}");
+        return ExitCode::from(DISMISSED);
+    }
     // Anything other than an explicit answer leaves the request pending.
     let exit = Rc::new(Cell::new(DISMISSED));
     let app = gtk::Application::builder()
