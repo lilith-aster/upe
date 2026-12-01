@@ -37,4 +37,4 @@ Use dummy credentials in tests and screenshots. Preserve same-UID peer checks an
 
 ## Commits and Pull Requests
 
-Git history is empty. Use short, imperative subjects such as `Handle expired pinentry requests`. In pull requests, explain the behavior change, list the checks run, and link a related issue when available. Include a screenshot for visible TUI changes.
+Use short, imperative subjects such as `Handle expired pinentry requests`. In pull requests, explain the behavior change, list the checks run, and link a related issue when available. Include a screenshot for visible TUI changes.
