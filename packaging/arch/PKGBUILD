@@ -1,0 +1,90 @@
+# Maintainer: Lilith Aster <lilith@lilith-aster.me>
+
+pkgbase=upe
+pkgname=('upe' 'upe-gui')
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='User-level broker for authentication prompts'
+arch=('x86_64' 'aarch64')
+url='https://github.com/lilith-aster/upe'
+license=('LicenseRef-Unspecified')
+makedepends=(
+    'cargo'
+    'desktop-file-utils'
+    'gcc'
+    'gettext'
+    'gtk4'
+    'gtk4-layer-shell'
+    'systemd'
+)
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --release --frozen
+    UPE_GUI_LOCALEDIR=/usr/share/locale cargo build --release --frozen -p upe-gui
+}
+
+check() {
+    cd "$pkgbase-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen
+    cargo test --frozen -p upe-gui
+    desktop-file-validate crates/upe-gui/data/upe.Gui.desktop
+}
+
+package_upe() {
+    depends=('gcc-libs' 'glibc')
+    optdepends=(
+        'polkit: system authentication agent support'
+        'gnupg: GnuPG pinentry integration'
+    )
+
+    cd "$pkgbase-$pkgver"
+    install -Dm755 target/release/upe "$pkgdir/usr/bin/upe"
+    install -Dm755 scripts/upe-signal "$pkgdir/usr/lib/upe/upe-signal"
+
+    local applet
+    for applet in uped upe-tui upe-pinentry upe-askpass upe-polkit-agent upe-ask-password-agent upe-sysagent; do
+        ln -s upe "$pkgdir/usr/bin/$applet"
+    done
+
+    install -Dm644 systemd/uped.socket "$pkgdir/usr/lib/systemd/user/uped.socket"
+    install -Dm644 systemd/uped.service "$pkgdir/usr/lib/systemd/user/uped.service"
+    sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/uped|' "$pkgdir/usr/lib/systemd/user/uped.service"
+    install -Dm644 systemd/upe-polkit-agent.service "$pkgdir/usr/lib/systemd/user/upe-polkit-agent.service"
+    sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/upe-polkit-agent|' "$pkgdir/usr/lib/systemd/user/upe-polkit-agent.service"
+    install -Dm644 systemd/upe-ask-password-agent.service "$pkgdir/usr/lib/systemd/user/upe-ask-password-agent.service"
+    sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/upe-ask-password-agent|' "$pkgdir/usr/lib/systemd/user/upe-ask-password-agent.service"
+    install -Dm644 systemd/upe-sysagent.service "$pkgdir/usr/lib/systemd/system/upe-sysagent.service"
+    sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/upe-sysagent|' "$pkgdir/usr/lib/systemd/system/upe-sysagent.service"
+
+    install -Dm644 README.md "$pkgdir/usr/share/doc/upe/README.md"
+    install -Dm644 README.zh-cn.md "$pkgdir/usr/share/doc/upe/README.zh-cn.md"
+}
+
+package_upe-gui() {
+    pkgdesc='GTK 4 frontend for upe'
+    depends=("upe=$pkgver-$pkgrel" 'gtk4' 'gtk4-layer-shell')
+
+    cd "$pkgbase-$pkgver"
+    install -Dm755 target/release/upe-gui "$pkgdir/usr/bin/upe-gui"
+    install -Dm644 crates/upe-gui/data/upe.Gui.desktop "$pkgdir/usr/share/applications/upe.Gui.desktop"
+
+    local lang
+    while IFS= read -r lang; do
+        [[ -z "$lang" || "$lang" == \#* ]] && continue
+        install -d "$pkgdir/usr/share/locale/$lang/LC_MESSAGES"
+        msgfmt -o "$pkgdir/usr/share/locale/$lang/LC_MESSAGES/upe-gui.mo" "crates/upe-gui/po/$lang.po"
+    done < crates/upe-gui/po/LINGUAS
+}
